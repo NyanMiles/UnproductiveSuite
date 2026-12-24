@@ -1,0 +1,23 @@
+{% extends "catalog_base.html" %}
+{% block title %}Order received{% endblock %}
+{% block content %}
+<section class="admin-page">
+  <p class="eyebrow">ORDER RECEIVED</p>
+  <h1>Thank you<span class="accent">.</span></h1>
+  <p>Order {{ order_number }} · {{ order.created_at }} UTC</p>
+  <p>Status: {{ order.status | replace('_', ' ') | lower }}</p>
+  <p class="intro">Submitting an order does not guarantee acceptance or establish a confirmed delivery date. No payment was collected.</p>
+  {% if order.customer_name %}<p><strong>Customer:</strong> {{ order.customer_name }}<br><strong>Phone:</strong> {{ order.customer_phone }}</p>{% endif %}
+  {% if order.comments %}<p><strong>Comments:</strong> {{ order.comments }}</p>{% endif %}
+  <div class="admin-list">
+    {% for item in items %}
+      <div class="admin-item">
+        <div><h2>{{ item.name }}</h2><p>{{ item.quantity }} × {{ order.currency }} ${{ item.unit_price }}</p></div>
+        <span>{{ order.currency }} ${{ item.quantity * item.unit_price }}</span>
+      </div>
+    {% endfor %}
+  </div>
+  <p class="cart-total">Order total: {{ order.currency }} ${{ order.total }}</p>
+  <a href="{{ url_for('catalog.index') }}">Continue shopping →</a>
+</section>
+{% endblock %}

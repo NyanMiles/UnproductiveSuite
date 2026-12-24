@@ -6,7 +6,6 @@
     <div><p class="eyebrow">CATALOG MANAGEMENT</p><h1>Your collection<span class="accent">.</span></h1><p class="intro">Add and update the things in your catalog.</p></div>
     <a class="button" href="{{ url_for('catalog.edit') }}">Add a product <span aria-hidden="true">＋</span></a>
   </div>
-  <p><a href="{{ url_for('customers.admin_customers') }}">Manage customers →</a></p>
   <div class="admin-list">
     {% for product in products %}
       <div class="admin-item">
@@ -23,9 +22,5 @@
       <div class="empty-state"><span aria-hidden="true">✳</span><h3>Your catalog is empty.</h3><p>Add your first product to get started.</p></div>
     {% endfor %}
   </div>
-  <form method="post" action="{{ url_for('catalog.logout') }}" class="logout-form">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-    <button class="text-button" type="submit">Sign out →</button>
-  </form>
 </section>
 {% endblock %}

@@ -1,0 +1,49 @@
+{% extends "catalog_base.html" %}
+{% block title %}My cart{% endblock %}
+{% block content %}
+<section class="admin-page">
+  <p class="eyebrow">YOUR SELECTION</p>
+  <h1>My cart<span class="accent">.</span></h1>
+  {% if items %}
+    <div class="admin-list">
+      {% for item in items %}
+        <article class="admin-item cart-item">
+          <div>
+            <h2>{{ item.name if item.name is not none else 'Product no longer available' }}</h2>
+            {% if not item.available %}<p class="cart-warning">This product is unavailable. Remove it to proceed.</p>{% endif %}
+            {% if item.price is not none %}
+              <p>{{ currency }} ${{ item.price }} each · Subtotal: ${{ item.subtotal }}</p>
+            {% endif %}
+          </div>
+          <div class="cart-actions">
+            {% if item.available %}
+              <form method="post" action="{{ url_for('cart.update', product_id=item.product_id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label for="quantity-{{ item.product_id }}">Quantity</label>
+                <input id="quantity-{{ item.product_id }}" name="quantity" type="number" min="1" max="4294967295" value="{{ item.quantity }}" required>
+                <button class="button" type="submit">Update</button>
+              </form>
+            {% else %}
+              <span>Quantity: {{ item.quantity }}</span>
+            {% endif %}
+            <form method="post" action="{{ url_for('cart.remove', product_id=item.product_id) }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="text-button" type="submit">Remove</button>
+            </form>
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+    {% if can_checkout %}
+      <p class="cart-total">Order total: {{ currency }} ${{ total }}</p>
+      <a class="button" href="{{ url_for('cart.review_checkout') }}">Proceed to checkout</a>
+    {% endif %}
+    <form method="post" action="{{ url_for('cart.clear') }}" class="logout-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="text-button" type="submit">Clear cart</button>
+    </form>
+  {% else %}
+    <p class="intro">Your cart is empty. <a href="{{ url_for('catalog.index') }}">Explore the catalog →</a></p>
+  {% endif %}
+</section>
+{% endblock %}

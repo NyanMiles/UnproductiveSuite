@@ -48,7 +48,7 @@ def init_catalog():
                 price DECIMAL(10, 2) NOT NULL,
                 image_url VARCHAR(2048) NOT NULL,
                 available BOOLEAN NOT NULL DEFAULT TRUE
-            ) CHARACTER SET utf8mb4
+            ) ENGINE=InnoDB CHARACTER SET utf8mb4
         """)
         db.connection.commit()
     click.echo("Catalog table is ready.")
@@ -96,6 +96,13 @@ def csrf_token():
 @catalog_bp.app_context_processor
 def inject_csrf_token():
     return {"csrf_token": csrf_token}
+
+
+@catalog_bp.after_request
+def prevent_admin_caching(response):
+    if request.path.startswith("/catalog/admin"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def check_csrf():
@@ -191,7 +198,7 @@ def login():
         if hmac.compare_digest(password.encode("utf-8"), current_app.config["CATALOG_ADMIN_PASSWORD"].encode("utf-8")):
             session.clear()
             session["catalog_admin"] = True
-            return redirect(url_for("catalog.admin"))
+            return redirect(url_for("admin.dashboard"))
         flash("Incorrect password.", "error")
     return render_template("catalog_login.html")
 
@@ -262,9 +269,20 @@ def edit(product_id=None):
 def delete(product_id):
     check_csrf()
     with database() as db:
-        db.cursor.execute("DELETE FROM catalog_products WHERE id = %s", (product_id,))
-        db.connection.commit()
+        db.cursor.execute(
+            "DELETE FROM catalog_products WHERE id = %s "
+            "AND NOT EXISTS (SELECT 1 FROM shop_stock_lots l WHERE l.product_id=catalog_products.id AND l.quantity>0) "
+            "AND NOT EXISTS (SELECT 1 FROM shop_production_batches b WHERE b.product_id=catalog_products.id "
+            "AND b.status IN ('PLANNED','IN_PROGRESS')) "
+            "AND NOT EXISTS (SELECT 1 FROM shop_order_items i JOIN shop_orders o ON o.id=i.order_id "
+            "WHERE i.product_id=catalog_products.id AND o.status='CONFIRMED')", (product_id,),
+        )
         if not db.cursor.rowcount:
-            abort(404)
+            db.cursor.execute("SELECT id FROM catalog_products WHERE id=%s", (product_id,))
+            if not db.cursor.fetchone():
+                abort(404)
+            flash("Products with stock, active batches, or confirmed orders cannot be deleted.", "error")
+            return redirect(url_for("catalog.admin"))
+        db.connection.commit()
     flash("Product deleted.", "success")
     return redirect(url_for("catalog.admin"))

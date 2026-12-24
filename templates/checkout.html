@@ -1,0 +1,28 @@
+{% extends "catalog_base.html" %}
+{% block title %}Checkout{% endblock %}
+{% block content %}
+<section class="admin-page">
+  <p class="eyebrow">REVIEW YOUR ORDER</p>
+  <h1>Checkout<span class="accent">.</span></h1>
+  <p><strong>Customer:</strong> {{ customer.name }}<br><strong>Phone:</strong> {{ customer.phone }}</p>
+  <p><a href="{{ url_for('customers.profile') }}">Update your account details →</a></p>
+  <div class="admin-list">
+    {% for item in items %}
+      <div class="admin-item">
+        <div><h2>{{ item.name }}</h2><p>{{ item.quantity }} × {{ currency }} ${{ item.price }}</p></div>
+        <span>{{ currency }} ${{ item.quantity * item.price }}</span>
+      </div>
+    {% endfor %}
+  </div>
+  <p class="cart-total">Order total: {{ currency }} ${{ total }}</p>
+  <p class="intro">Submitting an order does not guarantee acceptance or establish a confirmed delivery date. No payment is collected online.</p>
+  <form method="post" action="{{ url_for('cart.checkout') }}" class="editor-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="checkout_token" value="{{ checkout_token }}">
+    <label for="comments">Comments <span class="optional">(optional; do not include sensitive information)</span></label>
+    <textarea id="comments" name="comments" rows="4" maxlength="65535">{{ comments }}</textarea>
+    <button class="button" type="submit">Submit order</button>
+  </form>
+  <p><a href="{{ url_for('cart.index') }}">← Edit cart</a></p>
+</section>
+{% endblock %}

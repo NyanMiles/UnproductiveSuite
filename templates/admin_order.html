@@ -1,0 +1,149 @@
+{% extends "catalog_base.html" %}
+{% block title %}Order ORD-{{ '%08d'|format(order.id) }}{% endblock %}
+{% block content %}
+<section class="admin-page">
+  <a class="back-link" href="{{ url_for('admin.orders') }}">← All orders</a>
+  <p class="eyebrow">ORDER MANAGEMENT</p>
+  <h1>ORD-{{ '%08d'|format(order.id) }}<span class="accent">.</span></h1>
+  <p><strong>Order:</strong> {{ order.status | replace('_', ' ') }} · <strong>Fulfillment:</strong> {{ order.fulfillment_status | replace('_', ' ') }} · <strong>Payment:</strong> {{ order.payment_status | replace('_', ' ') }} · <strong>Source:</strong> {{ order.source }} · {{ order.created_at }} UTC</p>
+  <p><strong>Customer snapshot:</strong> {{ order.customer_name or 'Not recorded' }} · {{ order.customer_phone or 'No phone recorded' }}</p>
+  <p><strong>Current account:</strong> <a href="{{ url_for('customers.admin_customer', customer_id=order.customer_id) }}">{{ order.account_name }}</a> · {{ order.account_phone or 'No phone' }}</p>
+  {% if order.comments %}<p><strong>Comments:</strong> {{ order.comments }}</p>{% endif %}
+  <p><strong>Estimated delivery:</strong> {{ order.estimated_delivery_date or 'Not assigned' }}</p>
+  <p><strong>Scheduled delivery:</strong> {{ order.scheduled_delivery_date or 'Not assigned' }} · <strong>Actual delivery:</strong> {{ order.actual_delivery_date or 'Not recorded' }} · <strong>Method:</strong> {{ (order.delivery_method | replace('_', ' ')) if order.delivery_method else 'Not assigned' }}</p>
+  {% if order.delivery_notes %}<p><strong>Delivery notes:</strong> {{ order.delivery_notes }}</p>{% endif %}
+  <p><a href="{{ url_for('fulfillment.print_orders', order_id=order.id) }}">Print order →</a>{% if order.customer_phone %} · <a href="tel:{{ order.customer_phone }}">Call customer →</a>{% endif %}</p>
+  <div class="admin-list">
+    {% for item in items %}
+      <div class="admin-item">
+        <div><h2>{{ item.name }}</h2><p>{{ item.quantity }} × {{ order.currency }} ${{ item.unit_price }}</p></div>
+        <div><span>{{ order.currency }} ${{ item.quantity * item.unit_price }} · Prepared: {{ item.prepared_quantity }} / {{ item.quantity }}</span>
+          {% if order.status == 'CONFIRMED' %}
+            <form method="post" action="{{ url_for('fulfillment.update_item', order_id=order.id, product_id=item.product_id) }}" class="inventory-form">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="expected_quantity" value="{{ item.prepared_quantity }}">
+              <label for="prepared-{{ item.product_id }}">Prepared</label>
+              <input id="prepared-{{ item.product_id }}" name="prepared_quantity" type="number" min="0" max="{{ item.quantity }}" value="{{ item.prepared_quantity }}" required>
+              <button class="button" type="submit">Update item</button>
+            </form>
+            <form method="post" action="{{ url_for('inventory.reserve', order_id=order.id, product_id=item.product_id) }}" class="inventory-form">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="expected_reserved" value="{{ item.reserved }}">
+              <input type="hidden" name="expected_allocated" value="{{ item.allocated }}">
+              <label>Reserved <input name="reserved" type="number" min="0" max="{{ item.quantity }}" value="{{ item.reserved }}" required></label>
+              <label>Allocated <input name="allocated" type="number" min="0" max="{{ item.quantity }}" value="{{ item.allocated }}" required></label>
+              <button class="button">Update stock assignment</button>
+            </form>
+            {% if item.expired_reserved %}<p>{{ item.expired_reserved }} reserved units have expired and cannot be consumed.</p>{% endif %}
+          {% endif %}
+        </div>
+      </div>
+    {% else %}
+      <p class="intro">No products in this draft.</p>
+    {% endfor %}
+  </div>
+  <p class="cart-total">Total: {{ order.currency }} ${{ order.total }}</p>
+  {% if order.status == 'DRAFT' and order.created_by == 'ADMIN' %}
+    <p><a class="button" href="{{ url_for('admin.edit_order', order_id=order.id) }}">Edit draft</a></p>
+  {% endif %}
+  {% if order.status == 'CONFIRMED' %}
+    <h2>Fulfillment</h2>
+    <p>Priority: {{ order.priority }}</p>
+    <form method="post" action="{{ url_for('fulfillment.set_priority', order_id=order.id) }}" class="editor-form narrow-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label for="priority">Priority</label>
+      <select id="priority" name="priority">{% for value in priorities %}<option value="{{ value }}" {% if value == order.priority %}selected{% endif %}>{{ value }}</option>{% endfor %}</select>
+      <button class="button" type="submit">Update priority</button>
+    </form>
+    {% if fulfillment_transitions %}
+      <form method="post" action="{{ url_for('fulfillment.change_status', order_id=order.id) }}" class="editor-form narrow-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="expected_status" value="{{ order.fulfillment_status }}">
+        <label for="fulfillment_status">Fulfillment status</label>
+        <select id="fulfillment_status" name="status">{% for value in fulfillment_transitions %}<option value="{{ value }}">{{ value | replace('_', ' ') }}</option>{% endfor %}</select>
+        <label for="actual_delivery_date">Actual delivery date <span class="optional">(required to complete)</span></label>
+        <input id="actual_delivery_date" name="actual_delivery_date" type="date" min="1000-01-01">
+        <button class="button" type="submit">Update fulfillment</button>
+      </form>
+    {% endif %}
+    <h2>Delivery coordination</h2>
+    <form method="post" action="{{ url_for('fulfillment.set_delivery', order_id=order.id) }}" class="editor-form narrow-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label for="estimated_delivery">Estimated delivery date</label>
+      <input id="estimated_delivery" name="estimated_delivery_date" type="date" min="1000-01-01" value="{{ order.estimated_delivery_date or '' }}">
+      <label for="scheduled_delivery">Confirmed delivery date</label>
+      <input id="scheduled_delivery" name="scheduled_delivery_date" type="date" min="1000-01-01" value="{{ order.scheduled_delivery_date or '' }}">
+      <label for="delivery_method">Delivery method</label>
+      <select id="delivery_method" name="delivery_method"><option value="">Not assigned</option>{% for method in delivery_methods %}<option value="{{ method }}" {% if order.delivery_method == method %}selected{% endif %}>{{ method | replace('_', ' ') }}</option>{% endfor %}</select>
+      <label for="delivery_notes">Delivery notes</label>
+      <textarea id="delivery_notes" name="delivery_notes" rows="3" maxlength="65535">{{ order.delivery_notes or '' }}</textarea>
+      <button class="button" type="submit">Save delivery details</button>
+    </form>
+  {% endif %}
+  <h2>Payment</h2>
+  <p class="intro">Payment is tracked manually; no payment is collected here.</p>
+  <form method="post" action="{{ url_for('fulfillment.set_payment', order_id=order.id) }}" class="editor-form narrow-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="expected_payment_status" value="{{ order.payment_status }}">
+    <label for="payment_status">Payment status</label>
+    <select id="payment_status" name="payment_status">{% for value in payments %}<option value="{{ value }}" {% if order.payment_status == value %}selected{% endif %}>{{ value | replace('_', ' ') }}</option>{% endfor %}</select>
+    <button class="button" type="submit">Update payment status</button>
+  </form>
+  {% if transitions %}
+    <h2>Order review and status</h2>
+    <form method="post" action="{{ url_for('admin.change_status', order_id=order.id) }}" class="editor-form narrow-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="expected_status" value="{{ order.status }}">
+      <label for="status">Change status</label>
+      <select id="status" name="status">
+        {% for status in transitions %}
+          <option value="{{ status }}">{% if status == 'CONFIRMED' %}Approve order{% elif status == 'REJECTED' %}Reject order{% elif status == 'CANCELLED' %}Cancel order{% else %}{{ status | replace('_', ' ') }}{% endif %}</option>
+        {% endfor %}
+      </select>
+      <label for="reason">Reason <span class="optional">(required for rejection or cancellation)</span></label>
+      <textarea id="reason" name="reason" rows="3" maxlength="65535"></textarea>
+      <button class="button" type="submit">Update status</button>
+    </form>
+  {% endif %}
+  {% if order.status != 'CONFIRMED' %}
+  <h2>Estimated delivery date</h2>
+  <p class="intro">An estimate is not a confirmed delivery date. Leave blank to clear it.</p>
+  <form method="post" action="{{ url_for('admin.set_delivery_date', order_id=order.id) }}" class="editor-form narrow-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label for="estimated_delivery_date">Estimated delivery date</label>
+    <input id="estimated_delivery_date" name="estimated_delivery_date" type="date" min="1000-01-01" value="{{ order.estimated_delivery_date or '' }}">
+    <button class="button" type="submit">Save estimate</button>
+  </form>
+  {% endif %}
+  <h2>Internal notes</h2>
+  <p class="intro">These notes are visible only to administrators.</p>
+  <div class="admin-list">
+    {% for note in notes %}
+      <div class="admin-item"><div><p>{{ note.note }}</p><span>{{ note.created_at }} UTC · Admin</span></div></div>
+    {% else %}
+      <p class="intro">No internal notes yet.</p>
+    {% endfor %}
+  </div>
+  <form method="post" action="{{ url_for('admin.add_note', order_id=order.id) }}" class="editor-form narrow-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label for="note">Add internal note</label>
+    <textarea id="note" name="note" rows="3" maxlength="65535" required></textarea>
+    <button class="button" type="submit">Add note</button>
+  </form>
+  <h2>Order history</h2>
+  <p class="intro">Status changes are recorded from the installation of Order Review onward.</p>
+  <div class="admin-list">
+    {% for event in history %}
+      <div class="admin-item">
+        <div>
+          <p>{{ event.kind }}: {{ event.previous_status | replace('_', ' ') if event.previous_status else 'Created' }} → {{ event.status | replace('_', ' ') }}</p>
+          <span>{{ event.created_at }} UTC · {{ event.actor }}</span>
+          {% if event.reason %}<p>Reason: {{ event.reason }}</p>{% endif %}
+        </div>
+      </div>
+    {% else %}
+      <p class="intro">No status changes recorded.</p>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}

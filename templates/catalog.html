@@ -40,6 +40,13 @@
           <div class="product-meta"><span>{{ product.category }}</span><span>{{ currency }}</span></div>
           <div class="product-title"><h3>{{ product.name }}</h3><span>${{ '%.2f'|format(product.price) }}</span></div>
           {% if product.description %}<p class="product-description">{{ product.description }}</p>{% endif %}
+          {% if product.available and config.SECRET_KEY %}
+            <form method="post" action="{{ url_for('cart.add', product_id=product.id) }}" class="add-cart-form">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="quantity" value="1">
+              <button class="button" type="submit">Add to cart</button>
+            </form>
+          {% endif %}
         </article>
       {% endfor %}
     </div>

@@ -5,6 +5,11 @@ from api.todoist import todoist_bp
 from catalog import catalog_bp, init_catalog
 from customer_data import init_customers
 from customers import customers_bp
+from cart import cart_bp, init_cart
+from admin import admin_bp, init_admin
+from fulfillment import fulfillment_bp
+from inventory import init_inventory, inventory_bp
+from production import production_bp
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -24,8 +29,16 @@ if app.config["CUSTOMER_SESSION_DAYS"] <= 0:
 app.register_blueprint(todoist_bp)
 app.register_blueprint(catalog_bp)
 app.register_blueprint(customers_bp)
+app.register_blueprint(cart_bp)
+app.register_blueprint(admin_bp)
+app.register_blueprint(fulfillment_bp)
+app.register_blueprint(inventory_bp)
+app.register_blueprint(production_bp)
 app.cli.add_command(init_catalog)
 app.cli.add_command(init_customers)
+app.cli.add_command(init_cart)
+app.cli.add_command(init_admin)
+app.cli.add_command(init_inventory)
 
 @app.route("/")
 def home():

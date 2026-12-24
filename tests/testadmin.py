@@ -1,0 +1,795 @@
+import re
+import sqlite3
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from flask_app import app
+from testcart import SQLiteCursor
+from werkzeug.security import check_password_hash
+
+
+class AdminCursor(SQLiteCursor):
+    def execute(self, query, values=()):
+        if query.startswith("INSERT INTO shop_inventory"):
+            query = query.split(" ON DUPLICATE KEY")[0] + (
+                " ON CONFLICT(product_id) DO UPDATE SET quantity=excluded.quantity"
+            )
+        elif query.startswith("INSERT INTO shop_production_priorities"):
+            query = query.split(" ON DUPLICATE KEY")[0] + (
+                " ON CONFLICT(product_id) DO UPDATE SET priority=excluded.priority"
+            )
+        super().execute(query, values)
+
+
+class AdminTests(unittest.TestCase):
+    def setUp(self):
+        app.config.update(TESTING=True, SECRET_KEY="test-secret", CATALOG_ADMIN_PASSWORD="password", CATALOG_CURRENCY="MXN")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = str(Path(temp.name) / "admin.db")
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            connection.executescript("""
+                CREATE TABLE catalog_products (
+                    id INTEGER PRIMARY KEY, name TEXT, category TEXT, description TEXT, price TEXT,
+                    image_url TEXT, available INTEGER
+                );
+                CREATE TABLE shop_customers (
+                    id INTEGER PRIMARY KEY, name TEXT, phone TEXT UNIQUE, login_enabled INTEGER,
+                    pin_hash TEXT, created_at TEXT, updated_at TEXT
+                );
+                CREATE TABLE shop_customer_access_events (customer_id INTEGER, action TEXT, created_at TEXT);
+                CREATE TABLE shop_carts (customer_id INTEGER PRIMARY KEY, revision TEXT NOT NULL);
+                CREATE TABLE shop_cart_items (
+                    customer_id INTEGER, product_id INTEGER, quantity INTEGER,
+                    PRIMARY KEY (customer_id, product_id)
+                );
+                CREATE TABLE shop_inventory (product_id INTEGER PRIMARY KEY, quantity INTEGER);
+                CREATE TABLE shop_stock_migrations (name TEXT PRIMARY KEY);
+                CREATE TABLE shop_stock_archived_products (product_id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE shop_production_batches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER, product_name TEXT,
+                    planned_quantity INTEGER, produced_quantity INTEGER DEFAULT 0, defective_quantity INTEGER DEFAULT 0,
+                    version INTEGER DEFAULT 0,
+                    production_date TEXT, expiration_date TEXT, status TEXT, notes TEXT, created_at TEXT
+                );
+                CREATE TABLE shop_production_batch_orders (batch_id INTEGER, order_id INTEGER, PRIMARY KEY(batch_id, order_id));
+                CREATE TABLE shop_production_priorities (product_id INTEGER PRIMARY KEY, priority TEXT);
+                CREATE TABLE shop_stock_lots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER, quantity INTEGER,
+                    expiration_date TEXT, batch_id INTEGER UNIQUE, created_at TEXT
+                );
+                CREATE TABLE shop_stock_reservations (
+                    order_id INTEGER, lot_id INTEGER, quantity INTEGER, allocated INTEGER,
+                    PRIMARY KEY(order_id, lot_id)
+                );
+                CREATE TABLE shop_stock_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER, lot_id INTEGER, order_id INTEGER,
+                    batch_id INTEGER, action TEXT, quantity INTEGER, note TEXT, created_at TEXT
+                );
+                CREATE TABLE shop_orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER, checkout_revision TEXT UNIQUE,
+                    currency TEXT, total TEXT, customer_name TEXT, customer_phone TEXT, comments TEXT,
+                    status TEXT, source TEXT, customer_visible INTEGER DEFAULT 1,
+                    draft_version INTEGER DEFAULT 0, estimated_delivery_date TEXT, scheduled_delivery_date TEXT,
+                    actual_delivery_date TEXT, delivery_method TEXT, delivery_notes TEXT,
+                    fulfillment_status TEXT DEFAULT 'UNFULFILLED', payment_status TEXT DEFAULT 'UNPAID',
+                    priority TEXT DEFAULT 'NORMAL', created_by TEXT DEFAULT 'WEBSITE', created_at TEXT
+                );
+                CREATE TABLE shop_order_items (
+                    order_id INTEGER, product_id INTEGER, name TEXT, quantity INTEGER, unit_price TEXT,
+                    prepared_quantity INTEGER DEFAULT 0,
+                    PRIMARY KEY (order_id, product_id)
+                );
+                CREATE TABLE shop_order_status_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, previous_status TEXT,
+                    status TEXT, reason TEXT, actor TEXT, kind TEXT DEFAULT 'ORDER', created_at TEXT
+                );
+                CREATE TABLE shop_order_internal_notes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, note TEXT, created_at TEXT
+                );
+                INSERT INTO catalog_products VALUES (7, 'Print', 'Art', '', '12.50', '', 1);
+                INSERT INTO catalog_products VALUES (8, 'Pin', 'Art', '', '3.25', '', 1);
+                INSERT INTO shop_customers (id, name, phone, login_enabled) VALUES (1, 'Pat', '+525512345678', 1);
+            """)
+
+        @contextmanager
+        def fake_database():
+            connection = sqlite3.connect(self.path, timeout=10)
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN IMMEDIATE")
+            db = type("Database", (), {})()
+            db.connection = connection
+            db.cursor = AdminCursor(connection)
+            try:
+                yield db
+            finally:
+                connection.close()
+
+        for module in ("admin", "cart", "catalog", "customers", "fulfillment", "inventory", "production"):
+            patcher = patch(f"{module}.database", fake_database)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        auth = patch(
+            "customers.get_session_customer",
+            side_effect=lambda token: {"id": 1, "name": "Pat", "phone": "+525512345678"} if token == "1" else None,
+        )
+        auth.start()
+        self.addCleanup(auth.stop)
+        self.client = self.make_client()
+
+    def make_client(self, is_admin=True):
+        client = app.test_client()
+        client.set_cookie("customer_session", "1")
+        with client.session_transaction() as state:
+            state["csrf_token"] = "test-token"
+            if is_admin:
+                state["catalog_admin"] = True
+        return client
+
+    def rows(self, query):
+        with closing(sqlite3.connect(self.path)) as connection:
+            return connection.execute(query).fetchall()
+
+    def execute(self, query):
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            connection.execute(query)
+
+    def form(self, url="/catalog/admin/orders/new", client=None):
+        response = (client or self.client).get(url)
+        self.assertEqual(response.status_code, 200)
+        result = {}
+        for name in ("creation_token", "reviewed_products"):
+            match = re.search(rb'name="' + name.encode() + rb'" value="([^"]*)"', response.data)
+            result[name] = match.group(1).decode()
+        for product_id, value in re.findall(rb'name="price_(\d+)"[^>]*value="([^"]*)"', response.data):
+            result[f"price_{product_id.decode()}"] = value.decode()
+        version = re.search(rb'name="draft_version" value="([^"]*)"', response.data)
+        if version:
+            result["draft_version"] = version.group(1).decode()
+        return result
+
+    def post(self, url, client=None, **data):
+        return (client or self.client).post(url, data={"csrf_token": "test-token", **data})
+
+    def create(self, action="PENDING_REVIEW", qty="2", comments=""):
+        data = self.form()
+        data.update(customer_id="1", qty_7=qty, qty_8="0", comments=comments, action=action)
+        return self.post("/catalog/admin/orders/new", **data), data
+
+    def test_all_admin_endpoints_require_admin_not_customer_authentication(self):
+        client = self.make_client(is_admin=False)
+        for path in (
+            "/catalog/admin", "/catalog/admin/dashboard", "/catalog/admin/orders",
+            "/catalog/admin/orders?view=pending", "/catalog/admin/orders?view=drafts",
+            "/catalog/admin/orders?view=production", "/catalog/admin/orders?view=fulfillment",
+            "/catalog/admin/orders?view=history", "/catalog/admin/orders/new",
+            "/catalog/admin/orders/1", "/catalog/admin/orders/1/edit", "/catalog/admin/inventory",
+            "/catalog/admin/customers", "/catalog/admin/customers/1", "/catalog/admin/new",
+        ):
+            response = client.get(path)
+            self.assertEqual(response.status_code, 302, path)
+            self.assertIn("/catalog/admin/login", response.location)
+        for path in (
+            "/catalog/admin/orders/new", "/catalog/admin/orders/1/edit",
+            "/catalog/admin/orders/1/status", "/catalog/admin/orders/1/notes",
+            "/catalog/admin/orders/1/delivery-date", "/catalog/admin/inventory/7",
+            "/catalog/admin/customers", "/catalog/admin/7/delete",
+        ):
+            self.assertEqual(client.post(path).status_code, 302, path)
+        dashboard = self.client.get("/catalog/admin/dashboard")
+        self.assertEqual(dashboard.headers["Cache-Control"], "no-store")
+        for label in (b"Dashboard", b"Products", b"All Orders", b"Pending Review", b"Draft Orders",
+                      b"Create Order", b"Fulfillment", b"Production Backlog", b"Inventory",
+                      b"Customers", b"Order History"):
+            self.assertIn(label, dashboard.data)
+
+    def test_inventory_schema_initialization(self):
+        db = MagicMock()
+
+        @contextmanager
+        def fake_database():
+            yield db
+
+        with patch("admin.database", fake_database):
+            result = app.test_cli_runner().invoke(args=["init-admin"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("CREATE TABLE IF NOT EXISTS shop_inventory", db.cursor.execute.call_args.args[0])
+        self.assertIn("ON DELETE CASCADE", db.cursor.execute.call_args.args[0])
+        db.connection.commit.assert_called_once()
+
+    def test_mutations_require_csrf(self):
+        for path in ("/catalog/admin/orders/new", "/catalog/admin/orders/1/edit",
+                     "/catalog/admin/orders/1/status", "/catalog/admin/orders/1/notes",
+                     "/catalog/admin/orders/1/delivery-date", "/catalog/admin/inventory/7",
+                     "/catalog/admin/fulfillment/1/status", "/catalog/admin/fulfillment/1/items/7",
+                     "/catalog/admin/fulfillment/1/priority", "/catalog/admin/fulfillment/1/payment",
+                     "/catalog/admin/fulfillment/1/delivery"):
+            self.assertEqual(self.client.post(path).status_code, 400, path)
+        self.assertEqual(self.rows("SELECT * FROM shop_orders"), [])
+        self.assertEqual(self.rows("SELECT * FROM shop_inventory"), [])
+
+    def test_draft_edit_submit_and_customer_draft_privacy(self):
+        response, _ = self.create(action="DRAFT", comments="Initial")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.rows("SELECT status, source, total FROM shop_orders"), [("DRAFT", "OTHER", "25.00")])
+        self.assertEqual(self.make_client(is_admin=False).get("/catalog/orders/1").status_code, 404)
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/orders?view=drafts").data)
+        data = self.form("/catalog/admin/orders/1/edit")
+        data.update(customer_id="1", qty_7="1", qty_8="2", comments="Updated", action="PENDING_REVIEW")
+        response = self.post("/catalog/admin/orders/1/edit", **data)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.rows(
+            "SELECT customer_name, customer_phone, comments, status, source, total FROM shop_orders"
+        ), [("Pat", "+525512345678", "Updated", "PENDING_REVIEW", "OTHER", "19.00")])
+        self.assertEqual(self.rows("SELECT name, quantity, unit_price FROM shop_order_items ORDER BY product_id"),
+                         [("Print", 1, "12.50"), ("Pin", 2, "3.25")])
+        self.assertEqual(self.client.get("/catalog/admin/orders/1/edit").status_code, 409)
+        self.assertEqual(self.make_client(is_admin=False).get("/catalog/orders/1").status_code, 200)
+        self.assertEqual(self.rows(
+            "SELECT previous_status, status, actor FROM shop_order_status_events ORDER BY id"
+        ), [(None, "DRAFT", "ADMIN"), ("DRAFT", "PENDING_REVIEW", "ADMIN")])
+
+    def test_status_queues_and_transitions(self):
+        self.create()
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/orders?view=pending").data)
+        self.assertNotIn(b"ORD-00000001", self.client.get("/catalog/admin/production/").data)
+        self.assertNotIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
+        self.assertEqual(self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW",
+                                   status="FULFILLED").status_code, 400)
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="CONFIRMED")
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="UNFULFILLED", status="IN_PRODUCTION")
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/production/").data)
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="IN_PRODUCTION", status="READY_TO_PREPARE")
+        self.post("/catalog/admin/fulfillment/1/items/7", expected_quantity="0", prepared_quantity="2")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_TO_PREPARE", status="READY_FOR_DELIVERY")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_FOR_DELIVERY",
+                  status="FULFILLED", actual_delivery_date="2027-01-01")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="CANCELLED", reason="Old")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("COMPLETED",)])
+        self.assertIn(b"Pat", self.client.get("/catalog/admin/orders?view=history").data)
+        self.assertEqual(self.rows(
+            "SELECT previous_status, status, actor FROM shop_order_status_events ORDER BY id"
+        ), [(None, "PENDING_REVIEW", "ADMIN"), ("PENDING_REVIEW", "CONFIRMED", "ADMIN"),
+            ("UNFULFILLED", "IN_PRODUCTION", "ADMIN"), ("IN_PRODUCTION", "READY_TO_PREPARE", "ADMIN"),
+            ("READY_TO_PREPARE", "READY_FOR_DELIVERY", "ADMIN"), ("READY_FOR_DELIVERY", "FULFILLED", "ADMIN"),
+            ("CONFIRMED", "COMPLETED", "ADMIN")])
+
+    def test_website_order_is_available_for_review_and_approval(self):
+        client = self.make_client(is_admin=False)
+        self.post("/catalog/cart/add/7", client=client, quantity="2")
+        page = client.get("/catalog/checkout")
+        token = re.search(rb'name="checkout_token" value="([^"]+)"', page.data).group(1).decode()
+        self.post("/catalog/checkout", client=client, checkout_token=token, comments="Please call")
+        self.assertEqual(self.rows("SELECT status, source FROM shop_orders"), [("PENDING_REVIEW", "WEBSITE")])
+        self.assertEqual(self.rows("SELECT previous_status, status, actor FROM shop_order_status_events"),
+                         [(None, "PENDING_REVIEW", "WEBSITE")])
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/orders?view=pending").data)
+        detail = self.client.get("/catalog/admin/orders/1")
+        for expected in (b"Pat", b"+525512345678", b"Print", b"12.50", b"25.00", b"Please call", b"Approve order"):
+            self.assertIn(expected, detail.data)
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="CONFIRMED")
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("CONFIRMED",)])
+
+    def test_confirmed_order_can_be_fulfilled_without_production(self):
+        self.create()
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="CONFIRMED")
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
+        self.assertIn(b"<strong>1</strong><span>Available for fulfillment</span>",
+                      self.client.get("/catalog/admin/dashboard").data)
+        self.post("/catalog/admin/fulfillment/1/items/7", expected_quantity="0", prepared_quantity="2")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="UNFULFILLED", status="READY_FOR_DELIVERY")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_FOR_DELIVERY",
+                  status="FULFILLED", actual_delivery_date="2027-01-01")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("COMPLETED",)])
+
+    def test_confirmed_order_can_be_cancelled_with_recorded_reason(self):
+        self.create()
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="CONFIRMED")
+        self.post("/catalog/admin/orders/1/status", expected_status="CONFIRMED",
+                  status="CANCELLED", reason="Customer requested cancellation")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("CANCELLED",)])
+        self.assertEqual(self.rows(
+            "SELECT previous_status, status, reason FROM shop_order_status_events ORDER BY id DESC LIMIT 1"
+        ), [("CONFIRMED", "CANCELLED", "Customer requested cancellation")])
+        self.assertNotIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/orders?view=history").data)
+
+    def test_competing_review_actions_record_only_the_winning_transition(self):
+        self.create()
+        clients = [self.make_client(), self.make_client()]
+        decisions = (("CONFIRMED", ""), ("REJECTED", "Cannot supply"))
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(executor.map(
+                lambda pair: self.post("/catalog/admin/orders/1/status", client=pair[0],
+                                       expected_status="PENDING_REVIEW", status=pair[1][0], reason=pair[1][1]),
+                zip(clients, decisions),
+            ))
+        self.assertEqual([response.status_code for response in responses], [302, 302])
+        history = self.rows("SELECT previous_status, status FROM shop_order_status_events ORDER BY id")
+        self.assertEqual(len(history), 2)
+        self.assertEqual(history[1][0], "PENDING_REVIEW")
+        self.assertIn(history[1][1], ("CONFIRMED", "REJECTED"))
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [(history[1][1],)])
+
+    def test_rejection_and_cancellation_require_reasons_and_do_not_create_demand(self):
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="8", note="Opening stock")
+        self.create(comments="Customer comment")
+        for target in ("REJECTED", "CANCELLED"):
+            self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status=target, reason="  ")
+            self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("PENDING_REVIEW",)])
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW",
+                  status="REJECTED", reason="Cannot supply")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("REJECTED",)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(8,)])
+        self.assertNotIn(b"ORD-00000001", self.client.get("/catalog/admin/production/").data)
+        self.assertNotIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/orders?view=history").data)
+        detail = self.client.get("/catalog/admin/orders/1")
+        self.assertIn(b"Cannot supply", detail.data)
+        self.assertIn(b"Customer comment", detail.data)
+        customer = self.make_client(is_admin=False).get("/catalog/orders/1")
+        self.assertNotIn(b"Cannot supply", customer.data)
+        self.assertEqual(self.rows(
+            "SELECT previous_status, status, reason FROM shop_order_status_events ORDER BY id"
+        ), [(None, "PENDING_REVIEW", None), ("PENDING_REVIEW", "REJECTED", "Cannot supply")])
+        self.assertEqual(self.post("/catalog/admin/orders/1/status", expected_status="REJECTED",
+                                   status="IN_PRODUCTION").status_code, 400)
+
+    def test_internal_notes_are_private_and_validated(self):
+        self.create(comments="Customer comment")
+        self.post("/catalog/admin/orders/1/notes", note="  ")
+        self.post("/catalog/admin/orders/1/notes", note="\u00e9" * 32768)
+        self.assertEqual(self.rows("SELECT note FROM shop_order_internal_notes"), [])
+        self.post("/catalog/admin/orders/1/notes", note="<script>Private</script>")
+        self.post("/catalog/admin/orders/1/notes", note="Second note")
+        detail = self.client.get("/catalog/admin/orders/1")
+        self.assertIn(b"&lt;script&gt;Private&lt;/script&gt;", detail.data)
+        self.assertIn(b"Second note", detail.data)
+        customer = self.make_client(is_admin=False).get("/catalog/orders/1")
+        self.assertNotIn(b"Private", customer.data)
+        self.assertNotIn(b"Second note", customer.data)
+        self.assertEqual(self.post("/catalog/admin/orders/999/notes", note="Hello").status_code, 404)
+
+    def test_delivery_estimate_can_be_set_validated_and_cleared(self):
+        self.create()
+        self.post("/catalog/admin/orders/1/delivery-date", estimated_delivery_date="2027-02-28")
+        self.assertEqual(self.rows("SELECT estimated_delivery_date FROM shop_orders"), [("2027-02-28",)])
+        for invalid in ("2027-02-29", "20270228", "0001-01-01", "not-a-date"):
+            self.post("/catalog/admin/orders/1/delivery-date", estimated_delivery_date=invalid)
+            self.assertEqual(self.rows("SELECT estimated_delivery_date FROM shop_orders"), [("2027-02-28",)])
+        self.assertIn(b"2027-02-28", self.client.get("/catalog/admin/orders/1").data)
+        self.post("/catalog/admin/orders/1/delivery-date", estimated_delivery_date="")
+        self.assertEqual(self.rows("SELECT estimated_delivery_date FROM shop_orders"), [(None,)])
+        self.assertEqual(self.post("/catalog/admin/orders/999/delivery-date",
+                                   estimated_delivery_date="2027-02-28").status_code, 404)
+
+    def test_history_failure_rolls_back_status_change(self):
+        self.create()
+        self.execute("""
+            CREATE TRIGGER fail_history BEFORE INSERT ON shop_order_status_events
+            BEGIN SELECT RAISE(ABORT, 'history failure'); END
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="CONFIRMED")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("PENDING_REVIEW",)])
+        self.assertEqual(self.rows("SELECT status FROM shop_order_status_events"), [("PENDING_REVIEW",)])
+
+    def test_drafts_can_be_empty_but_submitted_orders_cannot(self):
+        response, _ = self.create(action="DRAFT", qty="0")
+        self.assertEqual(response.status_code, 302)
+        data = self.form("/catalog/admin/orders/1/edit")
+        data.update(customer_id="1", qty_7="0", qty_8="0", action="PENDING_REVIEW")
+        response = self.post("/catalog/admin/orders/1/edit", **data)
+        self.assertIn(b"Add at least one product", response.data)
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("DRAFT",)])
+        self.post("/catalog/admin/orders/1/status", expected_status="DRAFT", status="CANCELLED", reason="Not needed")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("CANCELLED",)])
+        self.assertEqual(self.make_client(is_admin=False).get("/catalog/orders/1").status_code, 404)
+
+    def test_stale_draft_edit_does_not_overwrite_newer_changes(self):
+        self.create(action="DRAFT")
+        first = self.form("/catalog/admin/orders/1/edit")
+        stale = dict(first)
+        first.update(customer_id="1", qty_7="3", qty_8="0", comments="New", action="DRAFT")
+        stale.update(customer_id="1", qty_7="1", qty_8="0", comments="Old", action="PENDING_REVIEW")
+        self.assertEqual(self.post("/catalog/admin/orders/1/edit", **first).status_code, 302)
+        response = self.post("/catalog/admin/orders/1/edit", **stale)
+        self.assertEqual(response.status_code, 409)
+        self.assertIn(b"draft was changed", response.data)
+        self.assertEqual(self.rows("SELECT comments, status, total FROM shop_orders"), [("New", "DRAFT", "37.50")])
+
+    def test_order_prices_are_rechecked_and_repeat_submission_is_idempotent(self):
+        data = self.form()
+        data.update(customer_id="1", qty_7="1", qty_8="0", comments="Call", action="PENDING_REVIEW")
+        self.execute("UPDATE catalog_products SET price='13.00' WHERE id=7")
+        response = self.post("/catalog/admin/orders/new", **data)
+        self.assertIn(b"prices changed", response.data)
+        self.assertEqual(self.rows("SELECT * FROM shop_orders"), [])
+        data["reviewed_products"] = re.search(rb'name="reviewed_products" value="([^"]+)"', response.data).group(1).decode()
+        response = self.post("/catalog/admin/orders/new", **data)
+        again = self.post("/catalog/admin/orders/new", **data)
+        self.assertEqual(response.location, again.location)
+        self.assertEqual(self.rows("SELECT total, comments, status, source FROM shop_orders"),
+                         [("12.50", "Call", "PENDING_REVIEW", "OTHER")])
+
+    def test_invalid_or_unavailable_items_and_currency_changes_are_rejected(self):
+        data = self.form()
+        data.update(customer_id="1", qty_7="1.5", qty_8="0", action="PENDING_REVIEW")
+        self.assertIn(b"whole-number quantity", self.post("/catalog/admin/orders/new", **data).data)
+        data["qty_7"] = "1"
+        self.execute("UPDATE catalog_products SET available=0 WHERE id=7")
+        self.assertIn(b"no longer available", self.post("/catalog/admin/orders/new", **data).data)
+        self.execute("UPDATE catalog_products SET available=1 WHERE id=7")
+        app.config["CATALOG_CURRENCY"] = "USD"
+        self.assertIn(b"Currency changed", self.post("/catalog/admin/orders/new", **data).data)
+        self.assertEqual(self.rows("SELECT * FROM shop_orders"), [])
+
+    def test_order_lists_paginate_without_omitting_records(self):
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            connection.executemany(
+                "INSERT INTO shop_orders (customer_id, checkout_revision, currency, total, status, source, created_at) "
+                "VALUES (1, ?, 'MXN', '1.00', 'PENDING_REVIEW', 'WEBSITE', '2026-01-01')",
+                [(f"order-{number}",) for number in range(51)],
+            )
+        first = self.client.get("/catalog/admin/orders")
+        second = self.client.get("/catalog/admin/orders?page=2")
+        self.assertIn(b"ORD-00000051", first.data)
+        self.assertNotIn(b"ORD-00000001", first.data)
+        self.assertIn(b"ORD-00000001", second.data)
+        self.assertIn(b"Next", first.data)
+        self.assertIn(b"Previous", second.data)
+        self.assertEqual(self.client.get("/catalog/admin/orders?page=0").status_code, 400)
+        self.assertEqual(self.client.get("/catalog/admin/orders?view=unknown").status_code, 404)
+
+    def test_simultaneous_submission_creates_one_admin_order(self):
+        data = self.form()
+        data.update(customer_id="1", qty_7="1", qty_8="0", action="PENDING_REVIEW")
+        clients = [self.make_client(), self.make_client()]
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(executor.map(
+                lambda client: self.post("/catalog/admin/orders/new", client=client, **data), clients,
+            ))
+        self.assertEqual(responses[0].location, responses[1].location)
+        self.assertEqual(len(self.rows("SELECT id FROM shop_orders")), 1)
+
+    def test_inventory_is_private_validated_and_not_changed_by_orders(self):
+        inventory = self.client.get("/catalog/admin/stock/")
+        self.assertIn(b"Total: 0", inventory.data)
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="17", note="Opening")
+        for invalid in ("-1", "1.5", "4294967296", ""):
+            self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity=invalid, note="Invalid")
+        self.post("/catalog/admin/stock/7/adjust", action="WASTE", quantity="18", note="Too much")
+        self.assertEqual(self.client.post("/catalog/admin/stock/7/adjust", data={"quantity": "9"}).status_code, 400)
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(17,)])
+        self.create()
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="CONFIRMED")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="UNFULFILLED", status="IN_PRODUCTION")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="IN_PRODUCTION", status="READY_TO_PREPARE")
+        self.post("/catalog/admin/fulfillment/1/items/7", expected_quantity="0", prepared_quantity="2")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_TO_PREPARE", status="READY_FOR_DELIVERY")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_FOR_DELIVERY",
+                  status="FULFILLED", actual_delivery_date="2027-01-01")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("COMPLETED",)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(17,)])
+        public = self.make_client(is_admin=False).get("/catalog/")
+        self.assertNotIn(b"Stock:", public.data)
+        self.assertNotIn(b">17<", public.data)
+
+    def test_manual_order_creates_customer_overrides_prices_and_confirms(self):
+        data = self.form()
+        data.update(
+            customer_mode="new", new_name="Alex", new_phone="5512349999", new_pin="1234",
+            qty_7="30", price_7="4.25", qty_8="2", price_8="3.25", action="CONFIRMED",
+            source="WHATSAPP", estimated_delivery_date="2027-03-01", scheduled_delivery_date="2027-03-04",
+            comments="Please call", internal_note="Private note",
+        )
+        response = self.post("/catalog/admin/orders/new", **data)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.rows(
+            "SELECT customer_name, customer_phone, total, status, source, created_by, "
+            "estimated_delivery_date, scheduled_delivery_date, fulfillment_status, payment_status FROM shop_orders"
+        ), [("Alex", "+525512349999", "134.00", "CONFIRMED", "WHATSAPP", "ADMIN",
+             "2027-03-01", "2027-03-04", "UNFULFILLED", "UNPAID")])
+        pin_hash, enabled = self.rows("SELECT pin_hash, login_enabled FROM shop_customers WHERE name='Alex'")[0]
+        self.assertTrue(enabled)
+        self.assertTrue(check_password_hash(pin_hash, "1234"))
+        self.assertEqual(self.rows("SELECT note FROM shop_order_internal_notes"), [("Private note",)])
+        self.assertEqual(self.post("/catalog/admin/orders/new", **data).location, response.location)
+        self.assertEqual(len(self.rows("SELECT id FROM shop_customers WHERE name='Alex'")), 1)
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
+
+    def test_manual_customer_without_phone_or_pin_and_customer_search(self):
+        data = self.form()
+        data.update(customer_mode="new", new_name="New Customer", qty_7="0", qty_8="0",
+                    action="DRAFT", source="PHONE")
+        self.assertEqual(self.post("/catalog/admin/orders/new", **data).status_code, 302)
+        self.assertEqual(self.rows("SELECT phone, pin_hash, login_enabled FROM shop_customers WHERE name='New Customer'"),
+                         [(None, None, 0)])
+        self.assertIn(b"New Customer", self.client.get("/catalog/admin/orders/new?customer_q=Customer").data)
+        self.assertIn(b"Pat", self.client.get("/catalog/admin/orders/new?customer_q=5512345678").data)
+        self.assertNotIn(b"New Customer", self.client.get("/catalog/admin/orders/new?customer_q=5512345678").data)
+
+    def test_invalid_manual_order_does_not_create_customer(self):
+        data = self.form()
+        data.update(customer_mode="new", new_name="Alex", new_phone="5512349999", new_pin="1234",
+                    qty_7="1", qty_8="0", price_7="-1", action="CONFIRMED")
+        self.post("/catalog/admin/orders/new", **data)
+        self.assertEqual(self.rows("SELECT id FROM shop_customers WHERE name='Alex'"), [])
+        data["price_7"] = "1.00"
+        self.execute("UPDATE catalog_products SET available=0 WHERE id=7")
+        self.post("/catalog/admin/orders/new", **data)
+        self.assertEqual(self.rows("SELECT id FROM shop_customers WHERE name='Alex'"), [])
+        self.assertEqual(self.rows("SELECT id FROM shop_orders"), [])
+        self.assertEqual(self.rows("SELECT * FROM shop_customer_access_events"), [])
+
+    def test_fulfillment_tracks_partial_items_scheduling_and_completion(self):
+        data = self.form()
+        data.update(customer_id="1", qty_7="2", qty_8="1", action="CONFIRMED", source="PHONE")
+        self.post("/catalog/admin/orders/new", **data)
+        self.post("/catalog/admin/fulfillment/1/items/7", prepared_quantity="1", expected_quantity="0")
+        self.post("/catalog/admin/fulfillment/1/items/7", prepared_quantity="2", expected_quantity="0")
+        self.assertEqual(self.rows("SELECT prepared_quantity FROM shop_order_items WHERE product_id=7"), [(1,)])
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="UNFULFILLED", status="READY_FOR_DELIVERY")
+        self.assertEqual(self.rows("SELECT status, fulfillment_status FROM shop_orders"), [("CONFIRMED", "UNFULFILLED")])
+        self.post("/catalog/admin/fulfillment/1/items/7", prepared_quantity="2", expected_quantity="1")
+        self.post("/catalog/admin/fulfillment/1/items/8", prepared_quantity="1", expected_quantity="0")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="UNFULFILLED", status="READY_FOR_DELIVERY")
+        self.assertEqual(self.rows("SELECT fulfillment_status FROM shop_orders"), [("READY_FOR_DELIVERY",)])
+        self.post("/catalog/admin/fulfillment/1/items/7", prepared_quantity="0", expected_quantity="2")
+        self.assertEqual(self.rows("SELECT prepared_quantity FROM shop_order_items WHERE product_id=7"), [(2,)])
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_FOR_DELIVERY", status="SCHEDULED")
+        self.assertEqual(self.rows("SELECT fulfillment_status FROM shop_orders"), [("READY_FOR_DELIVERY",)])
+        self.post("/catalog/admin/fulfillment/1/delivery", scheduled_delivery_date="2027-04-03",
+                  estimated_delivery_date="2027-04-01", delivery_method="PICKUP", delivery_notes="Bring receipt")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_FOR_DELIVERY", status="SCHEDULED")
+        self.post("/catalog/admin/fulfillment/1/delivery", scheduled_delivery_date="2027-04-04",
+                  delivery_method="PICKUP")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="SCHEDULED", status="FULFILLED")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("CONFIRMED",)])
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="SCHEDULED",
+                  status="FULFILLED", actual_delivery_date="2027-04-04")
+        self.assertEqual(self.rows(
+            "SELECT status, fulfillment_status, payment_status, scheduled_delivery_date, actual_delivery_date "
+            "FROM shop_orders"
+        ), [("COMPLETED", "FULFILLED", "UNPAID", "2027-04-04", "2027-04-04")])
+        self.assertNotIn(b'href="/catalog/admin/orders/1"', self.client.get("/catalog/admin/fulfillment/").data)
+        self.assertEqual(self.rows(
+            "SELECT kind, previous_status, status FROM shop_order_status_events ORDER BY id DESC LIMIT 2"
+        ), [("ORDER", "CONFIRMED", "COMPLETED"), ("FULFILLMENT", "SCHEDULED", "FULFILLED")])
+
+    def test_completion_and_payment_history_failures_roll_back(self):
+        self.create(action="CONFIRMED")
+        self.post("/catalog/admin/fulfillment/1/items/7", prepared_quantity="2", expected_quantity="0")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="UNFULFILLED", status="READY_FOR_DELIVERY")
+        self.execute("""
+            CREATE TRIGGER fail_history BEFORE INSERT ON shop_order_status_events
+            BEGIN SELECT RAISE(ABORT, 'history unavailable'); END
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_FOR_DELIVERY",
+                      status="FULFILLED", actual_delivery_date="2027-01-01")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/fulfillment/1/payment", expected_payment_status="UNPAID", payment_status="PAID")
+        self.assertEqual(self.rows("SELECT status, fulfillment_status, payment_status, actual_delivery_date FROM shop_orders"),
+                         [("CONFIRMED", "READY_FOR_DELIVERY", "UNPAID", None)])
+
+    def test_fulfillment_filters_print_payment_and_authorization(self):
+        data = self.form()
+        data.update(customer_id="1", qty_7="1", qty_8="0", action="CONFIRMED", source="WHATSAPP",
+                    estimated_delivery_date="2001-02-01", scheduled_delivery_date="2028-02-01")
+        self.post("/catalog/admin/orders/new", **data)
+        self.post("/catalog/admin/fulfillment/1/priority", priority="URGENT")
+        self.post("/catalog/admin/fulfillment/1/payment", expected_payment_status="UNPAID", payment_status="PAID")
+        self.assertEqual(self.rows("SELECT payment_status, priority FROM shop_orders"), [("PAID", "URGENT")])
+        self.assertEqual(self.rows("SELECT kind, status FROM shop_order_status_events ORDER BY id DESC LIMIT 1"),
+                         [("PAYMENT", "PAID")])
+        created = self.rows("SELECT created_at FROM shop_orders")[0][0][:10]
+        for filter_query in (
+            "number=ORD-00000001", "customer=Pat", "source=WHATSAPP", "status=UNFULFILLED",
+            "created=" + created, "estimated=2001-02-01", "scheduled=2028-02-01",
+            "priority=URGENT", "product=Print",
+        ):
+            result = self.client.get("/catalog/admin/fulfillment/?view=list&" + filter_query)
+            self.assertIn(b'href="/catalog/admin/orders/1"', result.data, filter_query)
+        for sort in ("order", "customer", "source", "status", "created", "estimated", "scheduled", "priority", "product"):
+            self.assertEqual(self.client.get("/catalog/admin/fulfillment/?sort=" + sort).status_code, 200)
+        self.create(action="CONFIRMED")
+        scheduled = self.client.get("/catalog/admin/fulfillment/?view=list&scheduled_only=1&sort=scheduled&direction=asc")
+        self.assertIn(b'href="/catalog/admin/orders/1"', scheduled.data)
+        self.assertNotIn(b'href="/catalog/admin/orders/2"', scheduled.data)
+        printed = self.client.get("/catalog/admin/fulfillment/print?order_id=1&order_id=2")
+        self.assertIn(b"ORD-00000001", printed.data)
+        self.assertIn(b"ORD-00000002", printed.data)
+        customer = self.make_client(is_admin=False)
+        for url in ("/catalog/admin/fulfillment/", "/catalog/admin/fulfillment/print?order_id=1"):
+            self.assertEqual(customer.get(url).status_code, 302)
+        self.assertEqual(customer.post("/catalog/admin/fulfillment/1/payment").status_code, 302)
+
+    def test_inventory_migration_imports_opening_stock_once(self):
+        self.execute("INSERT INTO shop_inventory (product_id, quantity) VALUES (7, 9)")
+        self.execute(
+            "INSERT INTO shop_orders (id, customer_id, checkout_revision, currency, total, status, source) "
+            "VALUES (9, 1, 'old', 'MXN', '1.00', 'CONFIRMED', 'WEBSITE')"
+        )
+        self.execute("INSERT INTO shop_order_items (order_id, product_id, name, quantity, unit_price) "
+                     "VALUES (9, 99, 'Deleted print', 1, '1.00')")
+        from inventory import init_inventory
+
+        with patch("inventory.database") as mocked_database:
+            @contextmanager
+            def migration_database():
+                connection = sqlite3.connect(self.path)
+                connection.row_factory = sqlite3.Row
+                db = type("Database", (), {})()
+                db.connection = connection
+
+                class MigrationCursor(AdminCursor):
+                    def execute(self, query, values=()):
+                        if not query.strip().startswith("CREATE TABLE IF NOT EXISTS"):
+                            super().execute(query, values)
+
+                db.cursor = MigrationCursor(connection)
+                try:
+                    yield db
+                finally:
+                    connection.close()
+
+            mocked_database.side_effect = migration_database
+            for _ in range(2):
+                result = app.test_cli_runner().invoke(init_inventory)
+                self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.rows("SELECT product_id, quantity FROM shop_stock_lots"), [(7, 9)])
+        self.assertEqual(self.rows("SELECT action, quantity FROM shop_stock_events"), [("OPENING", 9)])
+        self.assertEqual(self.rows("SELECT product_id, name FROM shop_stock_archived_products"), [(99, "Deleted print")])
+        self.assertIn(b"Deleted print", self.client.get("/catalog/admin/production/").data)
+        self.post("/catalog/admin/production/batches", product_id="99", planned_quantity="1", order_id="9")
+        self.assertEqual(self.rows("SELECT product_name FROM shop_production_batches"), [("Deleted print",)])
+
+    def test_backlog_counts_demand_reservations_and_completed_batch_once(self):
+        self.create(action="CONFIRMED", qty="10")
+        self.create(action="CONFIRMED", qty="5")
+        self.create(action="PENDING_REVIEW", qty="20")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="8", note="Opening")
+        self.post("/catalog/admin/fulfillment/1/items/7", prepared_quantity="3", expected_quantity="0")
+        self.post("/catalog/admin/stock/orders/1/products/7", reserved="2", allocated="1",
+                  expected_reserved="0", expected_allocated="0")
+        backlog = self.client.get("/catalog/admin/production/?product=Print")
+        for expected in (b"Confirmed: 15", b"Prepared: 3", b"Outstanding: 12", b"Available unreserved: 6",
+                         b"Reserved: 2", b"Required for production: <strong>4</strong>"):
+            self.assertIn(expected, backlog.data)
+        self.assertNotIn(b"ORD-00000003", backlog.data)
+        response = self.client.post("/catalog/admin/production/batches", data={
+            "csrf_token": "test-token", "product_id": "7", "planned_quantity": "4", "order_id": ["1", "2"],
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.rows("SELECT batch_id, order_id FROM shop_production_batch_orders ORDER BY order_id"),
+                         [(1, 1), (1, 2)])
+        self.assertIn(b"Required for production: <strong>4</strong>",
+                      self.client.get("/catalog/admin/production/").data)
+        data = {"expected_status": "PLANNED", "expected_version": "0", "status": "COMPLETED", "produced_quantity": "6",
+                "defective_quantity": "2", "production_date": "2027-01-01", "expiration_date": "2099-01-01"}
+        self.post("/catalog/admin/production/batches/1", **data)
+        self.post("/catalog/admin/production/batches/1", **data)
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots ORDER BY id"), [(8,), (4,)])
+        self.assertEqual(self.rows("SELECT action, quantity FROM shop_stock_events WHERE action='PRODUCTION'"),
+                         [("PRODUCTION", 4)])
+        self.assertIn(b"Required for production: <strong>0</strong>",
+                      self.client.get("/catalog/admin/production/").data)
+        self.assertIn(b"ORD-00000002", self.client.get("/catalog/admin/production/batches/1?print=1").data)
+
+    def test_reservations_prevent_overselling_and_cancel_releases(self):
+        self.create(action="CONFIRMED", qty="5")
+        self.create(action="CONFIRMED", qty="5")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="6", note="Opening")
+        clients = [self.make_client(), self.make_client()]
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(executor.map(
+                lambda pair: self.post(f"/catalog/admin/stock/orders/{pair[0]}/products/7", client=pair[1],
+                                       reserved="5", allocated="2", expected_reserved="0", expected_allocated="0"),
+                zip((1, 2), clients),
+            ))
+        self.assertEqual([response.status_code for response in responses], [302, 302])
+        reservations = self.rows("SELECT order_id, quantity FROM shop_stock_reservations")
+        self.assertEqual(len(reservations), 1)
+        self.assertEqual(reservations[0][1], 5)
+        order_id = reservations[0][0]
+        self.post(f"/catalog/admin/orders/{order_id}/status", expected_status="CONFIRMED",
+                  status="CANCELLED", reason="Cancelled")
+        self.assertEqual(self.rows("SELECT * FROM shop_stock_reservations"), [])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(6,)])
+
+    def test_batch_stale_edit_cannot_overwrite_recorded_production(self):
+        self.create(action="CONFIRMED", qty="2")
+        self.post("/catalog/admin/production/batches", product_id="7", planned_quantity="2", order_id="1")
+        self.post("/catalog/admin/production/batches/1", expected_status="PLANNED", expected_version="0",
+                  status="PLANNED", produced_quantity="2", defective_quantity="0", production_date="2027-01-01")
+        self.post("/catalog/admin/production/batches/1", expected_status="PLANNED", expected_version="0",
+                  status="COMPLETED", produced_quantity="1", defective_quantity="0", production_date="2027-01-01")
+        self.assertEqual(self.rows("SELECT status, produced_quantity, version FROM shop_production_batches"),
+                         [("PLANNED", 2, 1)])
+        self.assertEqual(self.rows("SELECT * FROM shop_stock_lots"), [])
+        self.post("/catalog/admin/production/batches/1", expected_status="PLANNED", expected_version="1",
+                  status="COMPLETED", produced_quantity="2", defective_quantity="0", production_date="2027-01-01")
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(2,)])
+
+    def test_completion_consumes_allocated_once_and_expired_stock_blocks(self):
+        self.create(action="CONFIRMED", qty="2")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="4", note="Opening")
+        self.post("/catalog/admin/stock/orders/1/products/7", reserved="2", allocated="1",
+                  expected_reserved="0", expected_allocated="0")
+        self.post("/catalog/admin/fulfillment/1/items/7", prepared_quantity="2", expected_quantity="0")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="UNFULFILLED", status="READY_FOR_DELIVERY")
+        self.execute("UPDATE shop_stock_lots SET expiration_date='2000-01-01'")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_FOR_DELIVERY",
+                  status="FULFILLED", actual_delivery_date="2027-01-01")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("CONFIRMED",)])
+        self.assertIn(b"Available: 0", self.client.get("/catalog/admin/stock/").data)
+        self.execute("UPDATE shop_stock_lots SET expiration_date='2099-01-01'")
+        for _ in range(2):
+            self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_FOR_DELIVERY",
+                      status="FULFILLED", actual_delivery_date="2027-01-01")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("COMPLETED",)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(3,)])
+        self.assertEqual(self.rows("SELECT * FROM shop_stock_reservations"), [])
+        self.assertEqual(self.rows("SELECT action, quantity FROM shop_stock_events WHERE action='CONSUME'"),
+                         [("CONSUME", -1)])
+
+    def test_inventory_and_batch_failures_roll_back_atomically(self):
+        self.create(action="CONFIRMED", qty="2")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="2", note="Opening")
+        self.post("/catalog/admin/stock/orders/1/products/7", reserved="2", allocated="2",
+                  expected_reserved="0", expected_allocated="0")
+        self.post("/catalog/admin/fulfillment/1/items/7", prepared_quantity="2", expected_quantity="0")
+        self.post("/catalog/admin/fulfillment/1/status", expected_status="UNFULFILLED", status="READY_FOR_DELIVERY")
+        self.post("/catalog/admin/production/batches", product_id="7", planned_quantity="1", order_id="1")
+        self.execute("""
+            CREATE TRIGGER fail_stock_event BEFORE INSERT ON shop_stock_events
+            BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/fulfillment/1/status", expected_status="READY_FOR_DELIVERY",
+                      status="FULFILLED", actual_delivery_date="2027-01-01")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/production/batches/1", expected_status="PLANNED", status="COMPLETED",
+                      expected_version="0", produced_quantity="1", defective_quantity="0", production_date="2027-01-01")
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(2,)])
+        self.assertEqual(self.rows("SELECT quantity, allocated FROM shop_stock_reservations"), [(2, 2)])
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("CONFIRMED",)])
+        self.assertEqual(self.rows("SELECT status FROM shop_production_batches"), [("PLANNED",)])
+
+    def test_delivery_filter_priority_and_protected_product_deletion(self):
+        data = self.form()
+        data.update(customer_id="1", qty_7="2", qty_8="0", action="CONFIRMED",
+                    scheduled_delivery_date="2027-02-01")
+        self.post("/catalog/admin/orders/new", **data)
+        self.post("/catalog/admin/production/7/priority", priority="URGENT")
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/production/?delivery_date=2027-02-01").data)
+        self.assertNotIn(b"ORD-00000001", self.client.get("/catalog/admin/production/?delivery_date=2027-01-01").data)
+        self.assertEqual(self.rows("SELECT priority FROM shop_production_priorities"), [("URGENT",)])
+        self.post("/catalog/admin/7/delete")
+        self.assertEqual(self.rows("SELECT id FROM catalog_products WHERE id=7"), [(7,)])
+        self.post("/catalog/admin/orders/1/status", expected_status="CONFIRMED", status="CANCELLED", reason="No longer needed")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Stock")
+        self.post("/catalog/admin/7/delete")
+        self.assertEqual(self.rows("SELECT id FROM catalog_products WHERE id=7"), [(7,)])
+
+    def test_production_and_inventory_require_admin_and_csrf(self):
+        customer = self.make_client(is_admin=False)
+        for path in ("/catalog/admin/stock/", "/catalog/admin/production/", "/catalog/admin/production/batches",
+                     "/catalog/admin/production/batches/1?print=1"):
+            self.assertEqual(customer.get(path).status_code, 302)
+        for path in ("/catalog/admin/stock/7/adjust", "/catalog/admin/stock/orders/1/products/7",
+                     "/catalog/admin/production/7/priority", "/catalog/admin/production/batches",
+                     "/catalog/admin/production/batches/1"):
+            self.assertEqual(customer.post(path).status_code, 302)
+            self.assertEqual(self.client.post(path).status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

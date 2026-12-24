@@ -1,0 +1,72 @@
+{% extends "catalog_base.html" %}
+{% block title %}Fulfillment{% endblock %}
+{% block content %}
+<section class="admin-page fulfillment-page">
+  <p class="eyebrow">ORDER OPERATIONS</p>
+  <h1>Fulfillment<span class="accent">.</span></h1>
+  <div class="dashboard-grid">
+    <div><strong>{{ metrics.active }}</strong><span>Active orders</span></div>
+    <div><strong>{{ metrics.pending }}</strong><span>Pending production</span></div>
+    <div><strong>{{ metrics.production }}</strong><span>In production</span></div>
+    <div><strong>{{ metrics.ready }}</strong><span>Ready for delivery</span></div>
+    <div><strong>{{ metrics.scheduled }}</strong><span>Scheduled</span></div>
+    <div><strong>{{ metrics.overdue }}</strong><span>Overdue</span></div>
+    <div><strong>{{ metrics.outstanding }}</strong><span>Outstanding units</span></div>
+  </div>
+  <p><a href="{{ url_for('fulfillment.index', view='list', scheduled_only='1', sort='scheduled', direction='asc') }}">Scheduled deliveries →</a>{% if filters.scheduled_only %} · <a href="{{ url_for('fulfillment.index', view='list') }}">Show all active orders</a>{% endif %}</p>
+  <details>
+    <summary>Filter, sort, and choose view</summary>
+    <form method="get" class="fulfillment-filters">
+      {% if filters.scheduled_only %}<input type="hidden" name="scheduled_only" value="1">{% endif %}
+      <label>Order number <input name="number" value="{{ filters.number }}" placeholder="ORD-123"></label>
+      <label>Customer <input name="customer" value="{{ filters.customer }}"></label>
+      <label>Source <select name="source"><option value="">All</option>{% for value in sources %}<option value="{{ value }}" {% if filters.source == value %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label>
+      <label>Fulfillment status <select name="status"><option value="">All</option>{% for value in states %}<option value="{{ value }}" {% if filters.status == value %}selected{% endif %}>{{ value | replace('_', ' ') }}</option>{% endfor %}</select></label>
+      <label>Created on <input name="created" type="date" value="{{ filters.created }}"></label>
+      <label>Estimated date <input name="estimated" type="date" value="{{ filters.estimated }}"></label>
+      <label>Scheduled date <input name="scheduled" type="date" value="{{ filters.scheduled }}"></label>
+      <label>Priority <select name="priority"><option value="">All</option>{% for value in priorities %}<option value="{{ value }}" {% if filters.priority == value %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label>
+      <label>Product <input name="product" value="{{ filters.product }}"></label>
+      <label>Sort by <select name="sort">{% for value in sorts %}<option value="{{ value }}" {% if sort == value %}selected{% endif %}>{{ value | capitalize }}</option>{% endfor %}</select></label>
+      <label>Direction <select name="direction"><option value="asc" {% if direction == 'asc' %}selected{% endif %}>Ascending</option><option value="desc" {% if direction == 'desc' %}selected{% endif %}>Descending</option></select></label>
+      <label>View <select name="view"><option value="board" {% if view == 'board' %}selected{% endif %}>Kanban board</option><option value="list" {% if view == 'list' %}selected{% endif %}>Table / list</option></select></label>
+      <button class="button" type="submit">Apply</button>
+    </form>
+  </details>
+  <form method="get" action="{{ url_for('fulfillment.print_orders') }}">
+    <button class="button print-selected" type="submit">Print selected orders</button>
+    {% if view == 'board' %}
+      <div class="kanban">
+        {% for state in states %}
+          <section class="kanban-column">
+            <h2>{{ state | replace('_', ' ') }}</h2>
+            {% for order in orders if order.fulfillment_status == state %}
+              <article class="kanban-card">
+                <label><input type="checkbox" name="order_id" value="{{ order.id }}"> Select</label>
+                <h3><a href="{{ url_for('admin.order', order_id=order.id) }}">ORD-{{ '%08d'|format(order.id) }}</a></h3>
+                <p>{{ order.customer_name or order.account_name }} · {{ order.priority }}</p>
+                <p>{{ order.source }} · {{ order.outstanding }} units outstanding</p>
+                <p>Estimated: {{ order.estimated_delivery_date or '—' }}<br>Scheduled: {{ order.scheduled_delivery_date or '—' }}</p>
+                {% if order.customer_phone %}<a href="tel:{{ order.customer_phone }}">Call customer</a>{% endif %}
+              </article>
+            {% else %}<p class="intro">No orders.</p>{% endfor %}
+          </section>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="admin-list">
+        {% for order in orders %}
+          <div class="admin-item">
+            <label><input type="checkbox" name="order_id" value="{{ order.id }}"> Select</label>
+            <div><h2><a href="{{ url_for('admin.order', order_id=order.id) }}">ORD-{{ '%08d'|format(order.id) }}</a></h2>
+              <p>{{ order.customer_name or order.account_name }} · {{ order.source }} · {{ order.priority }} · {{ order.fulfillment_status | replace('_', ' ') }}</p>
+              <p>Created {{ order.created_at }} UTC · Estimated {{ order.estimated_delivery_date or '—' }} · Scheduled {{ order.scheduled_delivery_date or '—' }} · {{ order.outstanding }} units outstanding</p>
+            </div>
+            {% if order.customer_phone %}<a href="tel:{{ order.customer_phone }}">Call</a>{% endif %}
+          </div>
+        {% else %}<p class="intro">No active orders match these filters.</p>{% endfor %}
+      </div>
+    {% endif %}
+  </form>
+</section>
+{% endblock %}

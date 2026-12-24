@@ -1,0 +1,28 @@
+{% extends "catalog_base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<section class="admin-page">
+  <div class="admin-heading">
+    <div><p class="eyebrow">ORDER MANAGEMENT</p><h1>{{ title }}<span class="accent">.</span></h1></div>
+    <a class="button" href="{{ url_for('admin.edit_order') }}">Create order</a>
+  </div>
+  <div class="admin-list">
+    {% for order in orders %}
+      <div class="admin-item">
+        <div>
+          <h2><a href="{{ url_for('admin.order', order_id=order.id) }}">ORD-{{ '%08d'|format(order.id) }}</a></h2>
+          <span>{{ order.customer_name or order.account_name }} · {{ order.customer_phone or 'No saved phone' }} · {{ order.created_at }} UTC</span>
+          <p>{{ order.status | replace('_', ' ') }} · {{ order.source }} · {{ order.currency }} ${{ order.total }}</p>
+        </div>
+        <a href="{{ url_for('admin.order', order_id=order.id) }}">View →</a>
+      </div>
+    {% else %}
+      <p class="intro">No orders found.</p>
+    {% endfor %}
+  </div>
+  <div class="pagination">
+    {% if page > 1 %}<a href="{{ url_for('admin.orders', view=view, page=page-1) }}">← Previous</a>{% endif %}
+    {% if has_next %}<a href="{{ url_for('admin.orders', view=view, page=page+1) }}">Next →</a>{% endif %}
+  </div>
+</section>
+{% endblock %}
