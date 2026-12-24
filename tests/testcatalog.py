@@ -1,7 +1,12 @@
+import io
+import os
+import tempfile
 import unittest
 from contextlib import contextmanager
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
+
+from PIL import Image
 
 from flask_app import app
 
@@ -129,6 +134,76 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("CREATE TABLE IF NOT EXISTS catalog_products", db.cursor.execute.call_args.args[0])
         db.connection.commit.assert_called_once()
         db.close_connection.assert_called_once()
+
+    def test_upload_is_saved_served_and_preserved_on_edit(self):
+        self.login()
+        self.client.get("/catalog/admin/new")
+        db = MagicMock()
+
+        @contextmanager
+        def fake_database():
+            yield db
+
+        image = io.BytesIO()
+        Image.new("RGB", (4, 4), "red").save(image, format="PNG")
+        image.seek(0)
+        with tempfile.TemporaryDirectory() as upload_dir:
+            app.config["CATALOG_UPLOAD_DIR"] = upload_dir
+            with patch("catalog.database", fake_database):
+                response = self.client.post("/catalog/admin/new", data={
+                    "csrf_token": self.token(), "name": "Print", "category": "Art",
+                    "price": "10", "image_url": "https://example.com/old.png",
+                    "image_file": (image, "../../untrusted.txt"),
+                })
+                self.assertEqual(response.status_code, 302)
+                image_url = db.cursor.execute.call_args.args[1][4]
+                self.assertRegex(image_url, r"^/catalog/images/[0-9a-f]{32}\.png$")
+                self.assertEqual(len(os.listdir(upload_dir)), 1)
+                response = self.client.get(image_url)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.mimetype, "image/png")
+                self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+                response.close()
+                with patch("catalog.get_product", return_value=dict(PRODUCT, image_url=image_url)):
+                    response = self.client.post("/catalog/admin/7/edit", data={
+                        "csrf_token": self.token(), "name": "Print", "category": "Art",
+                        "price": "10", "image_url": image_url,
+                    })
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(db.cursor.execute.call_args.args[1][4], image_url)
+            self.assertEqual(self.client.get("/catalog/images/not-an-image.png").status_code, 404)
+
+    def test_upload_rejects_invalid_and_oversized_files_without_writing(self):
+        self.login()
+        self.client.get("/catalog/admin/new")
+        db = MagicMock()
+
+        @contextmanager
+        def fake_database():
+            yield db
+
+        with tempfile.TemporaryDirectory() as upload_dir:
+            app.config["CATALOG_UPLOAD_DIR"] = upload_dir
+            with patch("catalog.database", fake_database):
+                for data, message in (
+                    (b"not an image", b"Could not read that image"),
+                    (b"x" * (5 * 1024 * 1024 + 1), b"5 MB or smaller"),
+                ):
+                    response = self.client.post("/catalog/admin/new", data={
+                        "csrf_token": self.token(), "name": "Print", "category": "Art",
+                        "price": "10", "image_file": (io.BytesIO(data), "image.png"),
+                    })
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn(message, response.data)
+                db.cursor.execute.assert_not_called()
+                self.assertEqual(os.listdir(upload_dir), [])
+
+    def test_upload_requires_admin_and_csrf(self):
+        self.assertEqual(self.client.post("/catalog/admin/new").status_code, 302)
+        self.login()
+        self.assertEqual(self.client.post("/catalog/admin/new", data={
+            "image_file": (io.BytesIO(b"image"), "image.png"),
+        }).status_code, 400)
 
 
 if __name__ == "__main__":

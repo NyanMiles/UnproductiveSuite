@@ -11,6 +11,7 @@ app.config.update(
     SECRET_KEY=os.getenv("SECRET_KEY"),
     CATALOG_ADMIN_PASSWORD=os.getenv("CATALOG_ADMIN_PASSWORD"),
     CATALOG_CURRENCY=os.getenv("CATALOG_CURRENCY", "MXN"),
+    CATALOG_UPLOAD_DIR=os.getenv("CATALOG_UPLOAD_DIR") or os.path.join(app.instance_path, "catalog_uploads"),
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.getenv("ENVIRONMENT") == "production",

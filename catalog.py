@@ -1,4 +1,7 @@
 import hmac
+import io
+import os
+import re
 import secrets
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
@@ -8,13 +11,18 @@ from urllib.parse import urlparse
 import click
 from flask import (
     Blueprint, abort, current_app, flash, redirect, render_template, request,
-    session, url_for,
+    send_from_directory, session, url_for,
 )
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from database import MySQLDatabase
 
 
 catalog_bp = Blueprint("catalog", __name__, url_prefix="/catalog")
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_PIXELS = 16_000_000
+IMAGE_EXTENSIONS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
+IMAGE_FILENAME = re.compile(r"[0-9a-f]{32}\.(jpg|png|webp)\Z")
 
 
 @contextmanager
@@ -115,7 +123,11 @@ def product_from_form():
     if image_url:
         try:
             parsed_url = urlparse(image_url)
-            if len(image_url) > 2048 or parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+            local_prefix = url_for("catalog.uploaded_image", filename="")
+            is_upload = image_url.startswith(local_prefix) and IMAGE_FILENAME.fullmatch(image_url[len(local_prefix):])
+            if len(image_url) > 2048 or not (
+                is_upload or (parsed_url.scheme in ("http", "https") and parsed_url.hostname)
+            ):
                 raise ValueError
         except ValueError:
             return product, "Image URL must be a valid HTTP or HTTPS URL."
@@ -127,6 +139,34 @@ def product_from_form():
         return product, "Enter a price between 0 and 99999999.99 with at most two decimal places."
     product["price"] = price
     return product, None
+
+
+def prepare_image(upload):
+    data = upload.stream.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        return None, None, "Image must be 5 MB or smaller."
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            extension = IMAGE_EXTENSIONS.get(image.format)
+            if not extension:
+                return None, None, "Choose a JPEG, PNG, or WebP image."
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                return None, None, "Image must be at most 16 megapixels."
+            image.load()
+            output = io.BytesIO()
+            ImageOps.exif_transpose(image).save(output, format=image.format)
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+        return None, None, "Could not read that image. Choose a valid JPEG, PNG, or WebP file."
+    return output.getvalue(), extension, None
+
+
+@catalog_bp.get("/images/<filename>")
+def uploaded_image(filename):
+    if not IMAGE_FILENAME.fullmatch(filename):
+        abort(404)
+    response = send_from_directory(current_app.config["CATALOG_UPLOAD_DIR"], filename)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @catalog_bp.get("/")
@@ -178,11 +218,24 @@ def edit(product_id=None):
     if product is None:
         abort(404)
     if request.method == "POST":
+        if request.content_length is not None and request.content_length > MAX_IMAGE_BYTES + 1024 * 1024:
+            abort(413, description="Upload is too large. Images must be 5 MB or smaller.")
         check_csrf()
         product, error = product_from_form()
+        upload = request.files.get("image_file")
+        image_data = extension = None
+        if not error and upload and upload.filename:
+            image_data, extension, error = prepare_image(upload)
         if error:
             flash(error, "error")
         else:
+            if image_data is not None:
+                filename = f"{secrets.token_hex(16)}.{extension}"
+                upload_dir = current_app.config["CATALOG_UPLOAD_DIR"]
+                os.makedirs(upload_dir, exist_ok=True)
+                with open(os.path.join(upload_dir, filename), "xb") as image_file:
+                    image_file.write(image_data)
+                product["image_url"] = url_for("catalog.uploaded_image", filename=filename)
             values = (
                 product["name"], product["category"], product["description"],
                 product["price"], product["image_url"], product["available"],

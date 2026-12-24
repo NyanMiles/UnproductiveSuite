@@ -4,3 +4,4 @@ PyMySQL>=1,<2
 sshtunnel>=0.4,<1
 paramiko>=2.7,<4
 requests>=2,<3
+Pillow>=10,<12
