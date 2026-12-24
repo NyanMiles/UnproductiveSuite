@@ -33,6 +33,11 @@ class CatalogTests(unittest.TestCase):
             "csrf_token": self.token(), "password": "test-password",
         })
 
+    def test_root_redirects_to_catalog(self):
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/catalog/")
+
     def test_public_catalog_filters_and_renders_products(self):
         other = dict(PRODUCT, id=8, name="Pin", category="Accessories")
         with patch("catalog.get_products", return_value=[PRODUCT, other]):

@@ -1,6 +1,6 @@
 import os
 
-from flask import Flask, render_template
+from flask import Flask, redirect, render_template, url_for
 from api.todoist import todoist_bp
 from catalog import catalog_bp, init_catalog
 from dotenv import load_dotenv
@@ -22,7 +22,7 @@ app.cli.add_command(init_catalog)
 
 @app.route("/")
 def home():
-    return '<h1>Hola desde Flask 🚀</h1><a href="/catalog/">Ver catálogo</a>'
+    return redirect(url_for("catalog.index"))
 
 
 @app.route("/nfc")
