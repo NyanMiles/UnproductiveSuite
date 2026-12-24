@@ -1,0 +1,25 @@
+{% extends "catalog_base.html" %}
+{% block title %}{{ 'Register' if registration else 'Customer sign in' }}{% endblock %}
+{% block content %}
+<section class="admin-page narrow">
+  <p class="eyebrow">CUSTOMER ACCOUNT</p>
+  <h1>{{ 'Join us' if registration else 'Welcome back' }}<span class="accent">.</span></h1>
+  <p class="intro">Phone numbers are not verified. Do not use this account for payment information.</p>
+  <form method="post" class="editor-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    {% if registration %}
+      <label for="name">Full name</label>
+      <input id="name" name="name" maxlength="150" autocomplete="name" required>
+    {% endif %}
+    <label for="phone">Phone number <span class="optional">10 digits in Mexico, or international with +</span></label>
+    <input id="phone" name="phone" type="tel" maxlength="40" autocomplete="tel" required>
+    <label for="pin">Four-digit PIN</label>
+    <input id="pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="{{ 'new-password' if registration else 'current-password' }}" required>
+    <button class="button" type="submit">{{ 'Register' if registration else 'Sign in' }} <span aria-hidden="true">→</span></button>
+  </form>
+  <p class="intro">
+    {% if registration %}<a href="{{ url_for('customers.login') }}">Already registered? Sign in.</a>
+    {% else %}<a href="{{ url_for('customers.register') }}">Create an account.</a> Contact the administrator for help resetting your PIN.{% endif %}
+  </p>
+</section>
+{% endblock %}

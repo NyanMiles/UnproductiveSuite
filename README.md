@@ -2,7 +2,7 @@
 
 ## Catalog setup
 
-The public catalog is at `/catalog/`; the editor is at `/catalog/admin`. This is a catalog only, not a checkout or payment system.
+The public catalog is at `/catalog/`; the editor is at `/catalog/admin`. Customer accounts are available, but checkout, orders, and payment are not yet implemented.
 
 1. Install Python dependencies: `python -m pip install -r requirements.txt`.
 2. Fill in `.env` (or copy `.env.example` to `.env`). Set `ENVIRONMENT=local` to connect through SSH, or `ENVIRONMENT=production` to connect directly to MySQL. The existing connector uses MySQL port 3306 and SSH password authentication.
@@ -17,3 +17,13 @@ After updating an existing deployment, install the updated requirements and relo
 For production, serve the app over HTTPS behind a production WSGI server and set `ENVIRONMENT=production` so session cookies are marked secure. Protect the admin login with rate limiting at the reverse proxy; the application does not provide distributed login throttling. Do not expose the Flask development server to the internet. Database connection and query failures are reported as server errors rather than an empty catalog.
 
 Run the focused tests with `python -m unittest discover -s tests`.
+
+## Customer accounts
+
+After backing up the database, run `flask --app flask_app init-customers` to apply the initial customer schema (migration 1). The command creates separate InnoDB tables and does not modify existing products. Run it before using the customer or customer-management pages; re-running it is safe for the schema it creates. The database user needs permission to create tables and subsequently read and write them.
+
+Customers can register at `/catalog/register` and sign in at `/catalog/login`. Local 10-digit phone numbers are interpreted as Mexican numbers; use `+` and the country code for other international numbers. Phone numbers are unverified. A manually created customer cannot sign in until an administrator independently confirms their identity and enables login with a PIN. Administrators can manage records at `/catalog/admin/customers`, disable access, or reset a PIN. Changing login access or a phone number revokes existing customer sessions.
+
+Customer sessions use separate, random, server-revocable tokens and last 30 days by default. Set `CUSTOMER_SESSION_DAYS` to a positive integer to change the lifetime for new sessions. Set `ENVIRONMENT=production` and serve only over HTTPS to enable secure cookies. Authentication uses scrypt hashes, database-backed per-phone delays and lockouts, and per-client limits; behind a reverse proxy, configure trusted client IP handling and proxy-level rate limiting appropriately. Do not trust arbitrary forwarded headers. The existing administrator password must also be rate-limited at the proxy.
+
+A four-digit PIN and an unverified phone number cannot provide strong identity assurance. Never use these accounts to protect payment details or highly sensitive data. An administrator must verify identity independently before granting access to a manual record, changing its phone number, or resetting a PIN; a phone number by itself is not proof of identity.

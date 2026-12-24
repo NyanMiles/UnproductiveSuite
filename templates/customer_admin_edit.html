@@ -1,0 +1,27 @@
+{% extends "catalog_base.html" %}
+{% block title %}Manage customer{% endblock %}
+{% block content %}
+<section class="admin-page narrow">
+  <a class="back-link" href="{{ url_for('customers.admin_customers') }}">← Back to customers</a>
+  <p class="eyebrow">CUSTOMER MANAGEMENT</p>
+  <h1>Manage customer<span class="accent">.</span></h1>
+  <p class="intro">Confirm identity independently before changing a phone number, enabling login, or resetting a PIN. Phone numbers are not verified.</p>
+  <form method="post" class="editor-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label for="name">Full name</label>
+    <input id="name" name="name" maxlength="150" value="{{ customer.name }}" required>
+    <label for="phone">Phone number</label>
+    <input id="phone" name="phone" type="tel" maxlength="40" value="{{ customer.phone or '' }}">
+    <label for="access">Login access (currently {{ 'enabled' if customer.login_enabled else 'disabled' }})</label>
+    <select id="access" name="access">
+      <option value="keep">Leave unchanged</option>
+      <option value="enable">Enable access or reset PIN</option>
+      <option value="disable">Disable access</option>
+    </select>
+    <label for="pin">New four-digit PIN <span class="optional">required when enabling or resetting</span></label>
+    <input id="pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password">
+    <label class="checkbox"><input type="checkbox" name="identity_confirmed"> I independently confirmed this customer's identity</label>
+    <button class="button" type="submit">Save customer</button>
+  </form>
+</section>
+{% endblock %}
