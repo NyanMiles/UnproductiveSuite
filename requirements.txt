@@ -1,0 +1,6 @@
+Flask>=2.2,<4
+python-dotenv>=1,<2
+PyMySQL>=1,<2
+sshtunnel>=0.4,<1
+paramiko>=2.7,<4
+requests>=2,<3

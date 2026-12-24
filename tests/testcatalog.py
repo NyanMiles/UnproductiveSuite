@@ -1,0 +1,135 @@
+import unittest
+from contextlib import contextmanager
+from decimal import Decimal
+from unittest.mock import MagicMock, patch
+
+from flask_app import app
+
+
+PRODUCT = {
+    "id": 7, "name": "Small print", "category": "Art",
+    "description": "A little print", "price": Decimal("12.50"),
+    "image_url": "", "available": True,
+}
+
+
+class CatalogTests(unittest.TestCase):
+    def setUp(self):
+        app.config.update(TESTING=True, SECRET_KEY="test-secret", CATALOG_ADMIN_PASSWORD="test-password")
+        self.client = app.test_client()
+
+    def token(self):
+        with self.client.session_transaction() as state:
+            return state["csrf_token"]
+
+    def login(self):
+        self.client.get("/catalog/admin/login")
+        return self.client.post("/catalog/admin/login", data={
+            "csrf_token": self.token(), "password": "test-password",
+        })
+
+    def test_public_catalog_filters_and_renders_products(self):
+        other = dict(PRODUCT, id=8, name="Pin", category="Accessories")
+        with patch("catalog.get_products", return_value=[PRODUCT, other]):
+            response = self.client.get("/catalog/?category=Art")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Small print", response.data)
+        self.assertIn(b"$12.50", response.data)
+        self.assertNotIn(b">Pin<", response.data)
+        self.assertIn(b"Accessories", response.data)
+
+    def test_admin_requires_configuration_and_authentication(self):
+        self.assertEqual(self.client.get("/catalog/admin").status_code, 302)
+        app.config["CATALOG_ADMIN_PASSWORD"] = ""
+        self.assertEqual(self.client.get("/catalog/admin/login").status_code, 503)
+
+    def test_login_rejects_bad_password_and_csrf(self):
+        self.client.get("/catalog/admin/login")
+        response = self.client.post("/catalog/admin/login", data={
+            "csrf_token": self.token(), "password": "wrong",
+        })
+        self.assertIn(b"Incorrect password", response.data)
+        self.assertEqual(self.client.post("/catalog/admin/login", data={
+            "csrf_token": "é", "password": "test-password",
+        }).status_code, 400)
+        self.assertEqual(self.login().status_code, 302)
+
+    def test_create_update_and_delete_use_parameterized_queries(self):
+        self.login()
+        self.client.get("/catalog/admin/new")
+        db = MagicMock()
+        db.cursor.rowcount = 1
+
+        @contextmanager
+        def fake_database():
+            yield db
+
+        data = {
+            "csrf_token": self.token(), "name": "New print", "category": "Art",
+            "description": "A print", "price": "12.50", "image_url": "",
+            "available": "on",
+        }
+        with patch("catalog.database", fake_database), patch("catalog.get_product", return_value=PRODUCT):
+            self.assertEqual(self.client.post("/catalog/admin/new", data=data).status_code, 302)
+            sql, values = db.cursor.execute.call_args.args
+            self.assertIn("INSERT INTO catalog_products", sql)
+            self.assertEqual(values[0], "New print")
+            self.assertEqual(values[3], Decimal("12.50"))
+            self.assertEqual(self.client.post("/catalog/admin/7/edit", data=data).status_code, 302)
+            sql, values = db.cursor.execute.call_args.args
+            self.assertIn("UPDATE catalog_products", sql)
+            self.assertEqual(values[-1], 7)
+            self.assertEqual(self.client.post("/catalog/admin/7/delete", data={
+                "csrf_token": self.token(),
+            }).status_code, 302)
+            self.assertEqual(db.cursor.execute.call_args.args[1], (7,))
+            self.assertEqual(db.connection.commit.call_count, 3)
+
+    def test_invalid_product_and_missing_csrf_do_not_write(self):
+        self.login()
+        self.client.get("/catalog/admin/new")
+        db = MagicMock()
+
+        @contextmanager
+        def fake_database():
+            yield db
+
+        with patch("catalog.database", fake_database):
+            response = self.client.post("/catalog/admin/new", data={
+                "csrf_token": self.token(), "name": "Print", "category": "Art",
+                "price": "1.999", "image_url": "",
+            })
+            self.assertIn(b"at most two decimal places", response.data)
+            response = self.client.post("/catalog/admin/new", data={
+                "csrf_token": self.token(), "name": "Print", "category": "Art",
+                "price": "10", "image_url": "http://[invalid",
+            })
+            self.assertIn(b"valid HTTP or HTTPS URL", response.data)
+            self.assertEqual(self.client.post("/catalog/admin/7/delete").status_code, 400)
+            db.cursor.execute.assert_not_called()
+
+    def test_database_errors_are_not_hidden(self):
+        with patch("catalog.get_products", side_effect=RuntimeError("database unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "database unavailable"):
+                self.client.get("/catalog/")
+
+    def test_connector_is_closed_when_connection_fails(self):
+        db = MagicMock()
+        db.connect.side_effect = RuntimeError("connection failed")
+        with patch("catalog.MySQLDatabase", return_value=db):
+            with self.assertRaisesRegex(RuntimeError, "connection failed"):
+                self.client.get("/catalog/")
+        db.close_connection.assert_called_once()
+
+    def test_init_catalog_creates_table_without_replacing_data(self):
+        db = MagicMock()
+        with patch("catalog.MySQLDatabase", return_value=db):
+            result = app.test_cli_runner().invoke(args=["init-catalog"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("CREATE TABLE IF NOT EXISTS catalog_products", db.cursor.execute.call_args.args[0])
+        db.connection.commit.assert_called_once()
+        db.close_connection.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

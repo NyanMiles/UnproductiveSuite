@@ -1,0 +1,30 @@
+{% extends "catalog_base.html" %}
+{% block title %}Manage catalog{% endblock %}
+{% block content %}
+<section class="admin-page">
+  <div class="admin-heading">
+    <div><p class="eyebrow">CATALOG MANAGEMENT</p><h1>Your collection<span class="accent">.</span></h1><p class="intro">Add and update the things in your catalog.</p></div>
+    <a class="button" href="{{ url_for('catalog.edit') }}">Add a product <span aria-hidden="true">＋</span></a>
+  </div>
+  <div class="admin-list">
+    {% for product in products %}
+      <div class="admin-item">
+        <div><span class="admin-category">{{ product.category }}{% if not product.available %} · SOLD OUT{% endif %}</span><h2>{{ product.name }}</h2><span>${{ '%.2f'|format(product.price) }}</span></div>
+        <div class="admin-actions">
+          <a href="{{ url_for('catalog.edit', product_id=product.id) }}">Edit</a>
+          <form method="post" action="{{ url_for('catalog.delete', product_id=product.id) }}" onsubmit="return confirm('Delete this product?')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="text-button">Delete</button>
+          </form>
+        </div>
+      </div>
+    {% else %}
+      <div class="empty-state"><span aria-hidden="true">✳</span><h3>Your catalog is empty.</h3><p>Add your first product to get started.</p></div>
+    {% endfor %}
+  </div>
+  <form method="post" action="{{ url_for('catalog.logout') }}" class="logout-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button class="text-button" type="submit">Sign out →</button>
+  </form>
+</section>
+{% endblock %}

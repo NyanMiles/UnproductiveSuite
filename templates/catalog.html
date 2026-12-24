@@ -1,0 +1,50 @@
+{% extends "catalog_base.html" %}
+{% block title %}Catalog{% endblock %}
+{% block content %}
+<section class="hero">
+  <div class="hero-content">
+    <p class="eyebrow"><span class="dot"></span> A LITTLE COLLECTION OF THINGS</p>
+    <h1>Good things,<br><em>all in one place.</em></h1>
+    <p class="hero-copy">Take a look around. You might find something you love.</p>
+    <a class="hero-link" href="#collection">EXPLORE THE COLLECTION <span aria-hidden="true">↓</span></a>
+  </div>
+  <div class="hero-art" aria-hidden="true">
+    <span class="art-sun">✳</span>
+    <span class="art-circle"></span>
+    <span class="art-caption">A collection<br>worth keeping.</span>
+    <span class="art-number">01 / 01</span>
+  </div>
+</section>
+<section class="collection" id="collection">
+  <div class="section-heading">
+    <div><p class="eyebrow">THE GOOD STUFF</p><h2>Explore the catalog<span class="accent">.</span></h2></div>
+    <p>Thoughtfully gathered, just for you.</p>
+  </div>
+  <div class="collection-bar">
+    <nav class="filters" aria-label="Filter by category">
+      <a href="{{ url_for('catalog.index') }}#collection" {% if not selected %}aria-current="page"{% endif %}>All items</a>
+      {% for category in categories %}
+        <a href="{{ url_for('catalog.index', category=category) }}#collection" {% if selected == category %}aria-current="page"{% endif %}>{{ category }}</a>
+      {% endfor %}
+    </nav>
+    <span class="item-count">{{ products|length }} {{ 'item' if products|length == 1 else 'items' }}</span>
+  </div>
+  {% if products %}
+    <div class="product-grid">
+      {% for product in products %}
+        <article class="product-card">
+          <div class="product-image">
+            {% if product.image_url %}<img src="{{ product.image_url }}" alt="{{ product.name }}" loading="lazy">{% else %}<span class="image-placeholder" aria-hidden="true">✳</span>{% endif %}
+            {% if not product.available %}<span class="sold-out">SOLD OUT</span>{% endif %}
+          </div>
+          <div class="product-meta"><span>{{ product.category }}</span><span>{{ currency }}</span></div>
+          <div class="product-title"><h3>{{ product.name }}</h3><span>${{ '%.2f'|format(product.price) }}</span></div>
+          {% if product.description %}<p class="product-description">{{ product.description }}</p>{% endif %}
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="empty-state"><span aria-hidden="true">✳</span><h3>Nothing here just yet.</h3><p>Check back soon for something good.</p></div>
+  {% endif %}
+</section>
+{% endblock %}

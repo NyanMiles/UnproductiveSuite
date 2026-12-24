@@ -1,12 +1,27 @@
+import os
+
 from flask import Flask, render_template
 from api.todoist import todoist_bp
+from catalog import catalog_bp, init_catalog
+from dotenv import load_dotenv
 
+load_dotenv()
 app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=os.getenv("SECRET_KEY"),
+    CATALOG_ADMIN_PASSWORD=os.getenv("CATALOG_ADMIN_PASSWORD"),
+    CATALOG_CURRENCY=os.getenv("CATALOG_CURRENCY", "MXN"),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("ENVIRONMENT") == "production",
+)
 app.register_blueprint(todoist_bp)
+app.register_blueprint(catalog_bp)
+app.cli.add_command(init_catalog)
 
 @app.route("/")
 def home():
-    return "<h1>Hola desde Flask 🚀</h1>"
+    return '<h1>Hola desde Flask 🚀</h1><a href="/catalog/">Ver catálogo</a>'
 
 
 @app.route("/nfc")

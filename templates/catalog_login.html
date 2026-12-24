@@ -1,0 +1,15 @@
+{% extends "catalog_base.html" %}
+{% block title %}Admin sign in{% endblock %}
+{% block content %}
+<section class="admin-page narrow">
+  <p class="eyebrow">CATALOG MANAGEMENT</p>
+  <h1>Welcome back<span class="accent">.</span></h1>
+  <p class="intro">Sign in to manage your collection.</p>
+  <form method="post" class="editor-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label for="password">Admin password</label>
+    <input id="password" type="password" name="password" required autocomplete="current-password">
+    <button class="button" type="submit">Sign in <span aria-hidden="true">→</span></button>
+  </form>
+</section>
+{% endblock %}
