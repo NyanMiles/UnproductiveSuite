@@ -3,6 +3,8 @@ import os
 from flask import Flask, redirect, render_template, url_for
 from api.todoist import todoist_bp
 from catalog import catalog_bp, init_catalog
+from customer_data import init_customers
+from customers import customers_bp
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -15,10 +17,15 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.getenv("ENVIRONMENT") == "production",
+    CUSTOMER_SESSION_DAYS=int(os.getenv("CUSTOMER_SESSION_DAYS", "30")),
 )
+if app.config["CUSTOMER_SESSION_DAYS"] <= 0:
+    raise ValueError("CUSTOMER_SESSION_DAYS must be a positive integer.")
 app.register_blueprint(todoist_bp)
 app.register_blueprint(catalog_bp)
+app.register_blueprint(customers_bp)
 app.cli.add_command(init_catalog)
+app.cli.add_command(init_customers)
 
 @app.route("/")
 def home():

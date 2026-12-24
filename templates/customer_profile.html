@@ -1,0 +1,21 @@
+{% extends "catalog_base.html" %}
+{% block title %}My profile{% endblock %}
+{% block content %}
+<section class="admin-page narrow">
+  <p class="eyebrow">CUSTOMER ACCOUNT</p>
+  <h1>My profile<span class="accent">.</span></h1>
+  <p class="intro">Contact the administrator to change your phone number or reset your PIN.</p>
+  <form method="post" class="editor-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label for="name">Full name</label>
+    <input id="name" name="name" maxlength="150" value="{{ customer.name }}" required>
+    <label>Phone number</label>
+    <p>{{ customer.phone }}</p>
+    <button class="button" type="submit">Save profile <span aria-hidden="true">→</span></button>
+  </form>
+  <form method="post" action="{{ url_for('customers.logout') }}" class="logout-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button class="text-button" type="submit">Sign out →</button>
+  </form>
+</section>
+{% endblock %}
