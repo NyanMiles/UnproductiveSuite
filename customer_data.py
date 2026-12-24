@@ -151,35 +151,17 @@ def register_customer(name, phone, pin, address):
         return True
 
 
-def authenticate(phone, pin, address, old_token, session_days):
+def authenticate(phone, pin, old_token, session_days):
     now = datetime.utcnow()
     with database() as db:
-        # Acquire locks in the same order for every login.
-        ip_key, ip = _lock_limit(db.cursor, "login-ip:" + address, now, timedelta(minutes=15))
-        if ip["attempts"] >= 30:
-            db.connection.commit()
-            return None
-        ip["attempts"] += 1
-        _save_limit(db.cursor, ip_key, ip)
-        phone_key, account = _lock_limit(db.cursor, "login-phone:" + phone, now, timedelta(minutes=15))
-        if account["blocked_until"] and now < account["blocked_until"]:
-            db.connection.commit()
-            return None
         db.cursor.execute(
-            "SELECT id, pin_hash, login_enabled FROM shop_customers WHERE phone=%s", (phone,),
+            "SELECT id, pin_hash, login_enabled FROM shop_customers WHERE phone=%s FOR UPDATE", (phone,),
         )
         customer = db.cursor.fetchone()
         pin_hash = customer["pin_hash"] if customer and customer["pin_hash"] else DUMMY_PIN_HASH
         valid = check_password_hash(pin_hash, pin)
         if not customer or not customer["login_enabled"] or not valid:
-            account["attempts"] += 1
-            delay = 900 if account["attempts"] >= 5 else 2 ** (account["attempts"] - 1)
-            account["blocked_until"] = now + timedelta(seconds=delay)
-            _save_limit(db.cursor, phone_key, account)
-            db.connection.commit()
             return None
-        account.update(attempts=0, window_started=now, blocked_until=None)
-        _save_limit(db.cursor, phone_key, account)
         if old_token and TOKEN.fullmatch(old_token):
             db.cursor.execute("DELETE FROM shop_customer_sessions WHERE token_hash=%s", (digest(old_token),))
         token = secrets.token_urlsafe(32)

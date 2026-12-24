@@ -74,7 +74,7 @@ def login():
             flash("Unable to sign in. Check your details or try again later.", "error")
         else:
             days = current_app.config["CUSTOMER_SESSION_DAYS"]
-            token = authenticate(phone, pin, client_address(), request.cookies.get(COOKIE_NAME), days)
+            token = authenticate(phone, pin, request.cookies.get(COOKIE_NAME), days)
             if token:
                 response = make_response(redirect(url_for("customers.profile")))
                 response.set_cookie(

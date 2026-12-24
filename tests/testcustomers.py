@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 from werkzeug.security import generate_password_hash
 
-from customer_data import authenticate, digest, normalize_phone, validate_pin
+from customer_data import authenticate, digest, normalize_phone, register_customer, validate_pin
 from flask_app import app
 
 
@@ -65,7 +65,7 @@ class CustomerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_pin(pin)
 
-    def test_authentication_throttles_and_rotates_tokens(self):
+    def test_authentication_succeeds_after_failures_and_rotates_tokens(self):
         customer = {
             "id": 4, "pin_hash": generate_password_hash("1234", method="scrypt"),
             "login_enabled": True,
@@ -82,40 +82,28 @@ class CustomerTests(unittest.TestCase):
         now = datetime(2026, 1, 1)
         with patch("customer_data.database", fake_database), patch("customer_data.datetime") as clock:
             clock.utcnow.return_value = now
-            self.assertIsNone(authenticate("+525512345678", "9999", "ip", old, 30))
-            self.assertIsNone(authenticate("+525512345678", "1234", "ip", old, 30))
-            clock.utcnow.return_value = now + timedelta(seconds=2)
-            token = authenticate("+525512345678", "1234", "ip", old, 30)
+            for _ in range(6):
+                self.assertIsNone(authenticate("+525512345678", "9999", old, 30))
+            token = authenticate("+525512345678", "1234", old, 30)
         self.assertIsNotNone(token)
         self.assertNotIn(digest(old), db.cursor.sessions)
         self.assertIn(digest(token), db.cursor.sessions)
         self.assertNotIn(token, db.cursor.sessions)
         self.assertEqual(db.cursor.sessions[digest(token)][0], 4)
 
-    def test_repeated_failures_temporarily_lock_account(self):
-        db = MagicMock()
-        db.cursor = AuthCursor({})
-
-        @contextmanager
-        def fake_database():
-            yield db
-
-        now = datetime(2026, 1, 1)
-        with patch("customer_data.database", fake_database), patch("customer_data.datetime") as clock:
-            for seconds in (0, 1, 3, 7, 15):
-                clock.utcnow.return_value = now + timedelta(seconds=seconds)
-                self.assertIsNone(authenticate("+525512345678", "9999", "ip", None, 30))
-            account = db.cursor.limits[digest("login-phone:+525512345678")]
-            self.assertEqual(account["attempts"], 5)
-            self.assertEqual(account["blocked_until"], now + timedelta(seconds=915))
-
-    def test_ip_limit_does_not_create_more_phone_records(self):
-        db = MagicMock()
-        db.cursor = AuthCursor({})
-        now = datetime(2026, 1, 1)
-        db.cursor.limits[digest("login-ip:ip")] = {
-            "attempts": 30, "window_started": now, "blocked_until": None,
+    def test_existing_login_limits_do_not_prevent_authentication(self):
+        customer = {
+            "id": 4, "pin_hash": generate_password_hash("1234", method="scrypt"),
+            "login_enabled": True,
         }
+        db = MagicMock()
+        db.cursor = AuthCursor({"+525512345678": customer})
+        now = datetime(2026, 1, 1)
+        for key in ("login-ip:ip", "login-phone:+525512345678"):
+            db.cursor.limits[digest(key)] = {
+                "attempts": 30, "window_started": now, "blocked_until": now + timedelta(minutes=15),
+            }
+        original_limits = dict(db.cursor.limits)
 
         @contextmanager
         def fake_database():
@@ -123,8 +111,25 @@ class CustomerTests(unittest.TestCase):
 
         with patch("customer_data.database", fake_database), patch("customer_data.datetime") as clock:
             clock.utcnow.return_value = now
-            self.assertIsNone(authenticate("+525512345678", "1234", "ip", None, 30))
-        self.assertNotIn(digest("login-phone:+525512345678"), db.cursor.limits)
+            token = authenticate("+525512345678", "1234", None, 30)
+        self.assertIsNotNone(token)
+        self.assertEqual(db.cursor.limits, original_limits)
+
+    def test_disabled_or_missing_customer_cannot_authenticate(self):
+        db = MagicMock()
+        db.cursor = AuthCursor({"+525512345678": {
+            "id": 4, "pin_hash": generate_password_hash("1234", method="scrypt"),
+            "login_enabled": False,
+        }})
+
+        @contextmanager
+        def fake_database():
+            yield db
+
+        with patch("customer_data.database", fake_database):
+            self.assertIsNone(authenticate("+525512345678", "1234", None, 30))
+            self.assertIsNone(authenticate("+525512345679", "1234", None, 30))
+        self.assertEqual(db.cursor.sessions, {})
 
     def test_registration_is_generic_and_csrf_protected(self):
         self.client.get("/catalog/register")
@@ -144,6 +149,22 @@ class CustomerTests(unittest.TestCase):
         self.assertEqual(response.status_code, 429)
         self.assertIn(b"Too many registration attempts", response.data)
 
+    def test_registration_limit_remains_in_effect(self):
+        db = MagicMock()
+        db.cursor = AuthCursor({})
+        now = datetime(2026, 1, 1)
+        db.cursor.limits[digest("register-ip:ip")] = {
+            "attempts": 10, "window_started": now, "blocked_until": None,
+        }
+
+        @contextmanager
+        def fake_database():
+            yield db
+
+        with patch("customer_data.database", fake_database), patch("customer_data.datetime") as clock:
+            clock.utcnow.return_value = now
+            self.assertFalse(register_customer("Pat", "+525512345678", "1234", "ip"))
+
     def test_init_customers_creates_tables_without_modifying_products(self):
         db = MagicMock()
         with patch("catalog.MySQLDatabase", return_value=db):
@@ -157,10 +178,11 @@ class CustomerTests(unittest.TestCase):
     def test_login_cookie_profile_and_logout(self):
         self.client.get("/catalog/login")
         token = "b" * 43
-        with patch("customers.authenticate", return_value=token):
+        with patch("customers.authenticate", return_value=token) as authenticate_mock:
             response = self.client.post("/catalog/login", data={
                 "csrf_token": self.token(), "phone": "5512345678", "pin": "1234",
             })
+        authenticate_mock.assert_called_once_with("+525512345678", "1234", None, 30)
         cookie = response.headers["Set-Cookie"]
         self.assertIn("HttpOnly", cookie)
         self.assertIn("Secure", cookie)
