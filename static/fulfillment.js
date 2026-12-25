@@ -5,6 +5,7 @@
 
   let state = JSON.parse(initial.textContent);
   let busy = false;
+  let needsRefresh = false;
   const active = ["PENDING_REVIEW", "IN_FULFILLMENT", "READY_FOR_DELIVERY"];
   const cards = new Map(Array.from(root.querySelectorAll("[data-product-id]"), card => [Number(card.dataset.productId), card]));
   const error = document.getElementById("fulfillment-error");
@@ -27,7 +28,7 @@
 
   function render() {
     const editable = active.includes(state.status);
-    const canAllocate = editable && !state.reconciliation_required;
+    const canAllocate = editable && !state.reconciliation_required && !needsRefresh;
     document.getElementById("fulfillment-status").textContent = label(state.status);
     document.getElementById("fulfillment-progress-text").textContent = `${state.progress}%`;
     document.getElementById("fulfillment-progress").value = state.progress;
@@ -56,7 +57,7 @@
       card.querySelector('[data-action="allocate"]').disabled = busy || !canAllocate || item.remaining === 0 || item.available <= 0;
     }
     bulk.disabled = busy || !canAllocate || !state.items.some(item => item.remaining > 0 && item.available > 0);
-    deliver.disabled = busy || state.reconciliation_required || state.status !== "READY_FOR_DELIVERY" || state.ordered === 0 || state.remaining !== 0;
+    deliver.disabled = busy || needsRefresh || state.reconciliation_required || state.status !== "READY_FOR_DELIVERY" || state.ordered === 0 || state.remaining !== 0;
     refresh.disabled = busy;
     date.disabled = busy || !editable;
     if (statusForm) {
@@ -66,13 +67,13 @@
       if (options.includes(previous)) statusSelect.value = previous;
       statusForm.hidden = options.length === 0;
       statusForm.querySelector('[name="expected_status"]').value = state.status;
-      for (const control of statusForm.querySelectorAll("input, select, button")) control.disabled = busy;
+      for (const control of statusForm.querySelectorAll("input, select, button")) control.disabled = busy || needsRefresh;
       updateManualDeliveryFields();
     }
     if (cancelControls) {
       cancelControls.hidden = !(transitions[state.status] || []).includes("CANCELLED");
       cancelControls.querySelector('[name="expected_status"]').value = state.status;
-      for (const control of cancelControls.querySelectorAll("input, textarea, button")) control.disabled = busy;
+      for (const control of cancelControls.querySelectorAll("input, textarea, button")) control.disabled = busy || needsRefresh;
     }
     if ("actual_delivery_date" in state) {
       document.getElementById("order-actual-delivery").textContent = state.actual_delivery_date || "Not recorded";
@@ -85,8 +86,15 @@
     busy = true;
     error.hidden = true;
     render();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-      const response = await fetch(url, body ? {method: "POST", body} : {});
+      const options = {signal: controller.signal};
+      if (body) {
+        options.method = "POST";
+        options.body = body;
+      }
+      const response = await fetch(url, options);
       if (response.redirected) throw new Error("Your session may have expired. Sign in again and refresh this page.");
       const contentType = response.headers.get("content-type") || "";
       if (!contentType.includes("application/json")) throw new Error(`Request failed (${response.status}). Refresh and try again.`);
@@ -94,10 +102,15 @@
       if (!response.ok) throw new Error(result.error || `Request failed (${response.status}).`);
       if (result.status !== state.status) historyNotice.hidden = false;
       state = result;
+      needsRefresh = false;
     } catch (problem) {
-      error.textContent = problem instanceof Error ? problem.message : "The request failed. Refresh and try again.";
+      if (body) needsRefresh = true;
+      const message = problem && problem.name === "AbortError" ? "The request timed out." :
+        problem instanceof Error ? problem.message : "The request failed.";
+      error.textContent = body ? `${message} The request may have completed. Refresh quantities before retrying.` : message;
       error.hidden = false;
     } finally {
+      clearTimeout(timeout);
       busy = false;
       render();
     }
