@@ -39,7 +39,7 @@
       {% for product in products %}
         <div class="admin-item manual-item">
           <div class="admin-product">
-            {% if product.image_url %}<img class="admin-thumbnail" src="{{ product.image_url }}" alt="">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
+            {% if product.image_url %}<img class="admin-thumbnail" src="{{ product.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
             <label for="qty-{{ product.id }}">{{ product.name }} · {{ config.CATALOG_CURRENCY }} ${{ product.price }}{% if not product.available %} · unavailable{% endif %}</label>
           </div>
           <div class="manual-pricing">

@@ -32,7 +32,7 @@
     {% for item in items %}
       <div class="admin-item">
         <div class="admin-product">
-          {% if item.image_url %}<img class="admin-thumbnail" src="{{ item.image_url }}" alt="">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
+          {% if item.image_url %}<img class="admin-thumbnail" src="{{ item.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
           <div><h2>{{ item.name }}</h2><p>{{ item.quantity }} × {{ order.currency }} ${{ item.unit_price }}</p></div>
         </div>
         <div><span>{{ order.currency }} ${{ item.quantity * item.unit_price }} · Prepared: {{ item.prepared_quantity }} / {{ item.quantity }}</span>

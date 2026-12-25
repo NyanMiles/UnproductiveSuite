@@ -34,7 +34,7 @@
       {% for product in products %}
         <article class="product-card">
           <div class="product-image">
-            {% if product.image_url %}<img src="{{ product.image_url }}" alt="{{ product.name }}" loading="lazy">{% else %}<span class="image-placeholder" aria-hidden="true">✳</span>{% endif %}
+            {% if product.image_url %}<img src="{{ product.image_url }}" alt="{{ product.name }}" width="160" height="160" loading="lazy">{% else %}<span class="image-placeholder" aria-hidden="true">✳</span>{% endif %}
             {% if not product.available %}<span class="sold-out">SOLD OUT</span>{% endif %}
           </div>
           <div class="product-meta"><span>{{ product.category }}</span><span>{{ currency }}</span></div>
@@ -44,7 +44,7 @@
             <button class="button open-product-dialog" type="button" data-dialog="product-{{ product.id }}" hidden>Add to cart</button>
             <dialog id="product-{{ product.id }}" class="product-dialog" aria-labelledby="product-title-{{ product.id }}">
               <button class="dialog-close" type="button" aria-label="Close">×</button>
-              {% if product.image_url %}<img src="{{ product.image_url }}" alt="{{ product.name }}">{% endif %}
+              {% if product.image_url %}<img src="{{ product.image_url }}" alt="{{ product.name }}" width="120" height="120">{% endif %}
               <p class="eyebrow">{{ product.category }}</p>
               <h2 id="product-title-{{ product.id }}">{{ product.name }}</h2>
               <p>{{ currency }} ${{ '%.2f'|format(product.price) }}</p>

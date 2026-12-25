@@ -8,7 +8,7 @@
     {% for product in products %}
       <div class="admin-item">
         <div class="admin-product">
-          {% if product.image_url %}<img class="admin-thumbnail" src="{{ product.image_url }}" alt="">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
+          {% if product.image_url %}<img class="admin-thumbnail" src="{{ product.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
           <div><h2>{{ product.name }}</h2><p>Total: {{ product.total }} · Available: {{ product.available_stock }} · Reserved: {{ product.reserved }} · Expired: {{ product.expired_stock }}</p></div>
         </div>
         <form method="post" action="{{ url_for('inventory.adjust', product_id=product.id) }}" class="editor-form narrow-form">
