@@ -4,7 +4,8 @@
 <section class="admin-page narrow">
   <p class="eyebrow">CUSTOMER ACCOUNT</p>
   <h1>My profile<span class="accent">.</span></h1>
-  <p class="intro">Contact the administrator to change your phone number or reset your PIN.</p>
+  <p class="intro">Contact the administrator to change your phone number or reset a forgotten PIN.</p>
+  <p><a href="{{ url_for('cart.orders') }}">View my orders →</a></p>
   <form method="post" class="editor-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <label for="name">Full name</label>
@@ -12,6 +13,17 @@
     <label>Phone number</label>
     <p>{{ customer.phone }}</p>
     <button class="button" type="submit">Save profile <span aria-hidden="true">→</span></button>
+  </form>
+  <h2>Change PIN</h2>
+  <form method="post" action="{{ url_for('customers.change_pin') }}" class="editor-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label for="current-pin">Current PIN</label>
+    <input id="current-pin" name="current_pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="current-password" required>
+    <label for="new-pin">New PIN</label>
+    <input id="new-pin" name="new_pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" required>
+    <label for="confirm-pin">Confirm new PIN</label>
+    <input id="confirm-pin" name="confirm_pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" required>
+    <button class="button" type="submit">Update PIN</button>
   </form>
   <form method="post" action="{{ url_for('customers.logout') }}" class="logout-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

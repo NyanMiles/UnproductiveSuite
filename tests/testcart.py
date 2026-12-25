@@ -22,6 +22,14 @@ class SQLiteCursor:
             query = query.split(" ON DUPLICATE KEY")[0] + (
                 " ON CONFLICT(customer_id, product_id) DO UPDATE SET quantity=excluded.quantity"
             )
+        elif query.startswith("INSERT INTO shop_guest_carts"):
+            query = query.split(" ON DUPLICATE KEY")[0] + (
+                " ON CONFLICT(token_hash) DO UPDATE SET updated_at=excluded.updated_at"
+            )
+        elif query.startswith("INSERT INTO shop_guest_cart_items"):
+            query = query.split(" ON DUPLICATE KEY")[0] + (
+                " ON CONFLICT(token_hash, product_id) DO UPDATE SET quantity=excluded.quantity"
+            )
         query = query.replace("%s", "?").replace(" FOR UPDATE", "").replace("UTC_TIMESTAMP()", "CURRENT_TIMESTAMP")
         self.cursor.execute(query, tuple(str(value) if isinstance(value, Decimal) else value for value in values))
 
@@ -59,10 +67,16 @@ class CartTests(unittest.TestCase):
             connection.executescript("""
                 CREATE TABLE catalog_products (id INTEGER PRIMARY KEY, name TEXT, price TEXT, available INTEGER);
                 CREATE TABLE shop_customers (id INTEGER PRIMARY KEY, name TEXT, phone TEXT);
+                CREATE TABLE shop_schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
                 CREATE TABLE shop_carts (customer_id INTEGER PRIMARY KEY, revision TEXT NOT NULL);
                 CREATE TABLE shop_cart_items (
                     customer_id INTEGER, product_id INTEGER, quantity INTEGER,
                     PRIMARY KEY (customer_id, product_id)
+                );
+                CREATE TABLE shop_guest_carts (token_hash TEXT PRIMARY KEY, updated_at TEXT NOT NULL);
+                CREATE TABLE shop_guest_cart_items (
+                    token_hash TEXT, product_id INTEGER, quantity INTEGER,
+                    PRIMARY KEY (token_hash, product_id)
                 );
                 CREATE TABLE shop_orders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER,
@@ -205,6 +219,12 @@ class CartTests(unittest.TestCase):
                 VALUES (44, 1, 'production', 'MXN', '12.50', '2026-01-03', 'IN_PRODUCTION', 'ADMIN'),
                        (45, 1, 'ready', 'MXN', '12.50', '2026-01-04', 'READY_FOR_FULFILLMENT', 'ADMIN'),
                        (46, 1, 'fulfilled', 'MXN', '25.00', '2026-01-05', 'FULFILLED', 'WEBSITE');
+                ALTER TABLE shop_orders ADD COLUMN fulfillment_status VARCHAR(32) NOT NULL DEFAULT 'UNFULFILLED';
+                INSERT INTO shop_orders (id, customer_id, checkout_revision, currency, total, created_at, status, source, fulfillment_status)
+                VALUES (47, 1, 'scheduled', 'MXN', '12.50', '2026-01-06', 'CONFIRMED', 'WEBSITE', 'SCHEDULED'),
+                       (48, 1, 'rejected', 'MXN', '12.50', '2026-01-07', 'REJECTED', 'WEBSITE', 'UNFULFILLED'),
+                       (49, 1, 'cancelled', 'MXN', '12.50', '2026-01-08', 'CANCELLED', 'WEBSITE', 'UNFULFILLED'),
+                       (50, 1, 'new', 'MXN', '12.50', '2026-01-09', 'CONFIRMED', 'WEBSITE', 'UNFULFILLED');
                 INSERT INTO shop_order_items (order_id, product_id, name, quantity, unit_price)
                 VALUES (45, 7, 'Print', 1, '12.50'), (46, 7, 'Print', 2, '12.50');
             """)
@@ -216,9 +236,11 @@ class CartTests(unittest.TestCase):
             class MigrationCursor:
                 def __init__(self):
                     self.cursor = connection.cursor()
+                    self.engine_query = False
 
                 def execute(self, query, values=()):
-                    if query.startswith("SELECT ENGINE") or "CREATE TABLE IF NOT EXISTS" in query:
+                    self.engine_query = query.startswith("SELECT ENGINE")
+                    if self.engine_query or "CREATE TABLE IF NOT EXISTS" in query:
                         return
                     if query.startswith("SHOW COLUMNS FROM "):
                         table = query.removeprefix("SHOW COLUMNS FROM ")
@@ -229,10 +251,12 @@ class CartTests(unittest.TestCase):
                             "WHERE order_id IN (SELECT id FROM shop_orders WHERE status='FULFILLED')"
                         )
                     else:
-                        self.cursor.execute(query, values)
+                        self.cursor.execute(query.replace("%s", "?").replace("UTC_TIMESTAMP()", "CURRENT_TIMESTAMP"), values)
 
                 def fetchone(self):
-                    return {"ENGINE": "InnoDB"}
+                    if self.engine_query:
+                        return {"ENGINE": "InnoDB"}
+                    return self.cursor.fetchone()
 
                 def fetchall(self):
                     return [{"Field": row[1]} for row in self.cursor.fetchall()]
@@ -246,19 +270,26 @@ class CartTests(unittest.TestCase):
                 connection.close()
 
         with patch("cart.database", migration_database):
-            for _ in range(2):
-                result = app.test_cli_runner().invoke(args=["init-cart"])
-                self.assertEqual(result.exit_code, 0, result.output)
+            result = app.test_cli_runner().invoke(args=["init-cart"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(self.rows("SELECT status FROM shop_orders WHERE id=44"), [("PREPARING",)])
+            self.execute("UPDATE shop_orders SET status='FULFILLED' WHERE id=44")
+            result = app.test_cli_runner().invoke(args=["init-cart"])
+            self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(self.rows(
             "SELECT id, customer_id, total, customer_name, customer_phone, comments, status, source, customer_visible "
             "FROM shop_orders ORDER BY id"
-        ), [(42, 1, "12.50", None, None, "Already migrated", "PENDING_REVIEW", "WEBSITE", 1),
+        ), [(42, 1, "12.50", None, None, "Already migrated", "NEW", "WEBSITE", 1),
             (43, 1, "0.00", None, None, None, "DRAFT", "WEBSITE", 0),
-            (44, 1, "12.50", None, None, None, "CONFIRMED", "OTHER", 1),
-            (45, 1, "12.50", None, None, None, "CONFIRMED", "OTHER", 1),
-            (46, 1, "25.00", None, None, None, "COMPLETED", "WEBSITE", 1)])
+            (44, 1, "12.50", None, None, None, "FULFILLED", "OTHER", 1),
+            (45, 1, "12.50", None, None, None, "PREPARING", "OTHER", 1),
+            (46, 1, "25.00", None, None, None, "DELIVERED", "WEBSITE", 1),
+            (47, 1, "12.50", None, None, None, "FULFILLED", "WEBSITE", 1),
+            (48, 1, "12.50", None, None, None, "REJECTED", "WEBSITE", 1),
+            (49, 1, "12.50", None, None, None, "CANCELLED", "WEBSITE", 1),
+            (50, 1, "12.50", None, None, None, "NEW", "WEBSITE", 1)])
         self.assertEqual(self.rows(
-            "SELECT id, fulfillment_status, payment_status, created_by FROM shop_orders WHERE id >= 44 ORDER BY id"
+            "SELECT id, fulfillment_status, payment_status, created_by FROM shop_orders WHERE id BETWEEN 44 AND 46 ORDER BY id"
         ), [(44, "IN_PRODUCTION", "UNPAID", "ADMIN"), (45, "READY_TO_PREPARE", "UNPAID", "ADMIN"),
             (46, "FULFILLED", "UNPAID", "WEBSITE")])
         self.assertEqual(self.rows("SELECT order_id, prepared_quantity FROM shop_order_items ORDER BY order_id"),
@@ -326,7 +357,7 @@ class CartTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT product_id FROM shop_cart_items"), [(8,)])
         self.assertEqual(self.rows(
             "SELECT previous_status, status, actor FROM shop_order_status_events"
-        ), [(None, "PENDING_REVIEW", "WEBSITE")])
+        ), [(None, "NEW", "WEBSITE")])
         self.assertIn(b"Order total: MXN $25.00", self.client.get(first.location).data)
         self.assertEqual(self.make_client("2").get(first.location).status_code, 404)
 
@@ -358,7 +389,7 @@ class CartTests(unittest.TestCase):
         self.assertEqual(self.rows(
             "SELECT customer_id, customer_name, customer_phone, comments, status, source, created_at "
             "FROM shop_orders"
-        )[0][:6], (1, "Pat", "+525512345678", "Please call first", "PENDING_REVIEW", "WEBSITE"))
+        )[0][:6], (1, "Pat", "+525512345678", "Please call first", "NEW", "WEBSITE"))
         self.assertIsNotNone(self.rows("SELECT created_at FROM shop_orders")[0][0])
         self.assertEqual(self.rows(
             "SELECT name, quantity, unit_price FROM shop_order_items ORDER BY product_id"
@@ -367,7 +398,7 @@ class CartTests(unittest.TestCase):
         order = self.client.get(response.location)
         for expected in (
             b"ORD-00000001", b"Pat", b"+525512345678", b"Please call first",
-            b"pending review", b"does not guarantee acceptance", b"confirmed delivery date",
+            b"Status: new", b"does not guarantee acceptance", b"confirmed delivery date",
         ):
             self.assertIn(expected, order.data)
         self.assertNotIn(b"New name", order.data)
@@ -442,7 +473,95 @@ class CartTests(unittest.TestCase):
         self.post("/catalog/checkout", checkout_token=token)
         self.assertEqual(self.rows("SELECT * FROM shop_orders"), [])
         self.assertEqual(self.post("/catalog/checkout", checkout_token="invalid").status_code, 400)
-        self.assertEqual(self.make_client("bad").get("/catalog/cart").status_code, 302)
+        self.assertIn(b"Your cart is empty", self.make_client("bad").get("/catalog/cart").data)
+
+    def test_guest_cart_survives_login_and_merges_once_at_checkout(self):
+        guest = self.make_client("bad")
+        self.post("/catalog/cart/add/7", client=guest, quantity="2")
+        self.post("/catalog/cart/add/8", client=guest, quantity="1")
+        self.post("/catalog/cart/update/8", client=guest, quantity="3")
+        self.post("/catalog/cart/add/7", quantity="1")
+        self.assertIn(b"Subtotal: $25.00", guest.get("/catalog/cart").data)
+        self.assertEqual(self.rows("SELECT quantity FROM shop_cart_items"), [(1,)])
+        self.assertEqual(guest.get("/catalog/checkout").location, "/catalog/login")
+        with patch("customers.authenticate", return_value="1"):
+            response = self.post("/catalog/login", client=guest, phone="5512345678", pin="1234")
+        self.assertEqual(response.location, "/catalog/checkout")
+        review = guest.get(response.location)
+        self.assertIn(b"Order total: MXN $47.25", review.data)
+        self.assertEqual(self.rows("SELECT product_id, quantity FROM shop_cart_items ORDER BY product_id"), [(7, 3), (8, 3)])
+        self.assertEqual(self.rows("SELECT * FROM shop_guest_cart_items"), [])
+        self.assertIn(b"Order total: MXN $47.25", guest.get("/catalog/checkout").data)
+        token = re.search(rb'name="checkout_token" value="([^"]+)"', review.data).group(1).decode()
+        response = self.post("/catalog/checkout", client=guest, checkout_token=token)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.rows("SELECT customer_id FROM shop_orders"), [(1,)])
+
+    def test_guest_merge_overflow_preserves_both_carts_and_can_be_corrected(self):
+        guest = self.make_client("bad")
+        self.post("/catalog/cart/add/7", client=guest, quantity="2")
+        self.post("/catalog/cart/add/7", quantity="4294967294")
+        guest.set_cookie("customer_session", "1")
+        response = guest.get("/catalog/cart")
+        self.assertIn(b"combined quantity exceeds", response.data)
+        self.assertEqual(self.rows("SELECT quantity FROM shop_cart_items"), [(4294967294,)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_guest_cart_items"), [(2,)])
+        self.post("/catalog/cart/update/7", client=guest, quantity="1")
+        self.assertEqual(self.rows("SELECT quantity FROM shop_guest_cart_items"), [(1,)])
+        self.assertIn(b"53687091187.50", guest.get("/catalog/cart").data)
+        self.assertEqual(self.rows("SELECT quantity FROM shop_cart_items"), [(4294967295,)])
+
+    def test_guest_carts_are_isolated_and_merge_is_atomic(self):
+        guest = self.make_client("bad")
+        other = self.make_client("bad")
+        response = self.post("/catalog/cart/add/7", client=guest, quantity="2")
+        self.assertEqual(response.location, "/catalog/#collection")
+        self.assertIn(b"Your cart is empty", other.get("/catalog/cart").data)
+        self.post("/catalog/cart/add/8", client=guest, quantity="1")
+        self.execute("""
+            CREATE TRIGGER fail_merge BEFORE INSERT ON shop_cart_items
+            WHEN NEW.product_id=8
+            BEGIN SELECT RAISE(ABORT, 'merge failure'); END
+        """)
+        guest.set_cookie("customer_session", "1")
+        with self.assertRaises(sqlite3.IntegrityError):
+            guest.get("/catalog/cart")
+        self.assertEqual(self.rows("SELECT * FROM shop_cart_items"), [])
+        self.assertEqual(len(self.rows("SELECT * FROM shop_guest_cart_items")), 2)
+        self.execute("DROP TRIGGER fail_merge")
+        self.assertEqual(guest.post("/catalog/cart/clear").status_code, 400)
+        self.assertEqual(len(self.rows("SELECT * FROM shop_guest_cart_items")), 2)
+        self.assertIn(b"Print", guest.get("/catalog/cart").data)
+        self.assertEqual(len(self.rows("SELECT * FROM shop_cart_items")), 2)
+
+    def test_registration_during_guest_checkout_returns_to_checkout_after_login(self):
+        guest = self.make_client("bad")
+        self.post("/catalog/cart/add/7", client=guest, quantity="1")
+        guest.get("/catalog/checkout")
+        with patch("customers.register_customer", return_value=True):
+            response = self.post(
+                "/catalog/register", client=guest, name="Pat", phone="5512345678", pin="1234",
+            )
+        self.assertEqual(response.location, "/catalog/login")
+        with patch("customers.authenticate", return_value="1"):
+            response = self.post("/catalog/login", client=guest, phone="5512345678", pin="1234")
+        self.assertEqual(response.location, "/catalog/checkout")
+        self.assertIn(b"Print", guest.get(response.location).data)
+
+    def test_order_history_only_lists_visible_owned_non_drafts(self):
+        self.post("/catalog/cart/add/7", quantity="1")
+        _, token = self.review()
+        self.post("/catalog/checkout", checkout_token=token)
+        self.execute("INSERT INTO shop_orders (id, customer_id, status, customer_visible) VALUES (2, 1, 'DRAFT', 1)")
+        self.execute("INSERT INTO shop_orders (id, customer_id, status, customer_visible) VALUES (3, 1, 'CANCELLED', 0)")
+        self.execute("INSERT INTO shop_orders (id, customer_id, status, customer_visible) VALUES (4, 2, 'CONFIRMED', 1)")
+        history = self.client.get("/catalog/orders")
+        self.assertIn(b"ORD-00000001", history.data)
+        for number in (b"ORD-00000002", b"ORD-00000003", b"ORD-00000004"):
+            self.assertNotIn(number, history.data)
+        self.assertEqual(self.client.get("/catalog/orders/3").status_code, 404)
+        self.assertEqual(self.client.get("/catalog/orders/4").status_code, 404)
+        self.assertEqual(self.make_client("bad").get("/catalog/orders").status_code, 302)
 
 
 if __name__ == "__main__":

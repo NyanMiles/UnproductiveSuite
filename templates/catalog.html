@@ -41,11 +41,32 @@
           <div class="product-title"><h3>{{ product.name }}</h3><span>${{ '%.2f'|format(product.price) }}</span></div>
           {% if product.description %}<p class="product-description">{{ product.description }}</p>{% endif %}
           {% if product.available and config.SECRET_KEY %}
-            <form method="post" action="{{ url_for('cart.add', product_id=product.id) }}" class="add-cart-form">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <input type="hidden" name="quantity" value="1">
-              <button class="button" type="submit">Add to cart</button>
-            </form>
+            <button class="button open-product-dialog" type="button" data-dialog="product-{{ product.id }}" hidden>Add to cart</button>
+            <dialog id="product-{{ product.id }}" class="product-dialog" aria-labelledby="product-title-{{ product.id }}">
+              <button class="dialog-close" type="button" aria-label="Close">×</button>
+              {% if product.image_url %}<img src="{{ product.image_url }}" alt="{{ product.name }}">{% endif %}
+              <p class="eyebrow">{{ product.category }}</p>
+              <h2 id="product-title-{{ product.id }}">{{ product.name }}</h2>
+              <p>{{ currency }} ${{ '%.2f'|format(product.price) }}</p>
+              {% if product.description %}<p class="dialog-description">{{ product.description }}</p>{% endif %}
+              <form method="post" action="{{ url_for('cart.add', product_id=product.id) }}" class="add-cart-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label for="quantity-{{ product.id }}">Quantity</label>
+                <div class="quantity-control">
+                  <button type="button" data-step="-1" aria-label="Decrease quantity">−</button>
+                  <input id="quantity-{{ product.id }}" name="quantity" type="number" min="1" max="4294967295" value="1" required>
+                  <button type="button" data-step="1" aria-label="Increase quantity">+</button>
+                </div>
+                <button class="button" type="submit">Add to the cart</button>
+              </form>
+            </dialog>
+            <noscript>
+              <form method="post" action="{{ url_for('cart.add', product_id=product.id) }}" class="add-cart-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label>Quantity <input type="number" name="quantity" min="1" max="4294967295" value="1" required></label>
+                <button class="button" type="submit">Add to cart</button>
+              </form>
+            </noscript>
           {% endif %}
         </article>
       {% endfor %}
@@ -54,4 +75,5 @@
     <div class="empty-state"><span aria-hidden="true">✳</span><h3>Nothing here just yet.</h3><p>Check back soon for something good.</p></div>
   {% endif %}
 </section>
+<script src="{{ url_for('static', filename='catalog.js') }}" defer></script>
 {% endblock %}

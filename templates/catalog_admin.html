@@ -8,10 +8,13 @@
   </div>
   <div class="admin-list">
     {% for product in products %}
-      <div class="admin-item">
-        <div><span class="admin-category">{{ product.category }}{% if not product.available %} · SOLD OUT{% endif %}</span><h2>{{ product.name }}</h2><span>${{ '%.2f'|format(product.price) }}</span></div>
+      <div class="admin-item editable-row">
+        <div class="admin-product">
+          {% if product.image_url %}<img class="admin-thumbnail" src="{{ product.image_url }}" alt="">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
+          <div><span class="admin-category">{{ product.category }}{% if not product.available %} · SOLD OUT{% endif %}</span><h2>{{ product.name }}</h2><span>${{ '%.2f'|format(product.price) }}</span></div>
+        </div>
         <div class="admin-actions">
-          <a href="{{ url_for('catalog.edit', product_id=product.id) }}">Edit</a>
+          <a class="row-link" href="{{ url_for('catalog.edit', product_id=product.id) }}" aria-label="Edit {{ product.name }}">Edit</a>
           <form method="post" action="{{ url_for('catalog.delete', product_id=product.id) }}" onsubmit="return confirm('Delete this product?')">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit" class="text-button">Delete</button>

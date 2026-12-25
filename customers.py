@@ -2,14 +2,14 @@ from functools import wraps
 
 from flask import (
     Blueprint, abort, current_app, flash, g, make_response, redirect, render_template,
-    request, url_for,
+    request, session, url_for,
 )
 from pymysql.err import IntegrityError
-from werkzeug.security import generate_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from catalog import admin_required, check_csrf, database
 from customer_data import (
-    authenticate, get_session_customer, normalize_phone, register_customer,
+    authenticate, digest, get_session_customer, normalize_phone, register_customer,
     revoke_session, validate_name, validate_pin,
 )
 
@@ -76,7 +76,8 @@ def login():
             days = current_app.config["CUSTOMER_SESSION_DAYS"]
             token = authenticate(phone, pin, request.cookies.get(COOKIE_NAME), days)
             if token:
-                response = make_response(redirect(url_for("customers.profile")))
+                destination = "cart.review_checkout" if session.pop("checkout_after_login", False) else "customers.profile"
+                response = make_response(redirect(url_for(destination)))
                 response.set_cookie(
                     COOKIE_NAME, token, max_age=days * 86400, httponly=True,
                     secure=current_app.config["SESSION_COOKIE_SECURE"], samesite="Lax",
@@ -117,6 +118,52 @@ def profile():
             flash("Profile updated.", "success")
             return redirect(url_for("customers.profile"))
     return render_template("customer_profile.html", customer=g.customer)
+
+
+@customers_bp.post("/account/pin")
+@customer_required
+def change_pin():
+    check_csrf()
+    try:
+        current_pin = validate_pin(request.form.get("current_pin", ""))
+        new_pin = validate_pin(request.form.get("new_pin", ""))
+        if new_pin != request.form.get("confirm_pin", ""):
+            raise ValueError("New PINs do not match.")
+        with database() as db:
+            db.cursor.execute(
+                "SELECT pin_hash, login_enabled FROM shop_customers WHERE id=%s FOR UPDATE",
+                (g.customer["id"],),
+            )
+            customer = db.cursor.fetchone()
+            if not customer or not customer["login_enabled"] or not customer["pin_hash"] or not check_password_hash(
+                customer["pin_hash"], current_pin
+            ):
+                raise ValueError("Current PIN is incorrect.")
+            db.cursor.execute(
+                "SELECT token_hash FROM shop_customer_sessions WHERE customer_id=%s AND token_hash=%s "
+                "AND expires_at>UTC_TIMESTAMP() FOR UPDATE",
+                (g.customer["id"], digest(request.cookies[COOKIE_NAME])),
+            )
+            if not db.cursor.fetchone():
+                abort(403, description="Your session has expired. Sign in again.")
+            db.cursor.execute(
+                "UPDATE shop_customers SET pin_hash=%s, updated_at=UTC_TIMESTAMP() WHERE id=%s",
+                (generate_password_hash(new_pin, method="scrypt"), g.customer["id"]),
+            )
+            db.cursor.execute(
+                "DELETE FROM shop_customer_sessions WHERE customer_id=%s AND token_hash<>%s",
+                (g.customer["id"], digest(request.cookies[COOKIE_NAME])),
+            )
+            db.cursor.execute(
+                "INSERT INTO shop_customer_access_events (customer_id, action, created_at) "
+                "VALUES (%s, %s, UTC_TIMESTAMP())", (g.customer["id"], "pin_change"),
+            )
+            db.connection.commit()
+    except ValueError as exc:
+        flash(str(exc), "error")
+    else:
+        flash("PIN updated. Other sessions have been signed out.", "success")
+    return redirect(url_for("customers.profile"))
 
 
 @customers_bp.route("/admin/customers", methods=["GET", "POST"])

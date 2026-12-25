@@ -13,6 +13,7 @@
       <nav aria-label="Main navigation">
         <a href="{{ url_for('catalog.index') }}">Catalog</a>
         <a href="{{ url_for('cart.index') }}">Cart</a>
+        <a href="{{ url_for('cart.orders') }}">My orders</a>
         <a href="{{ url_for('customers.profile') }}">My account</a>
         <a href="{{ url_for('admin.dashboard') }}">Manage <span aria-hidden="true">↗</span></a>
       </nav>
@@ -23,10 +24,10 @@
       <a href="{{ url_for('admin.dashboard') }}">Dashboard</a>
       <a href="{{ url_for('catalog.admin') }}">Products</a>
       <a href="{{ url_for('admin.orders') }}">All Orders</a>
-      <a href="{{ url_for('admin.orders', view='pending') }}">Order Review (Pending Review)</a>
+      <a href="{{ url_for('admin.orders', view='pending') }}">New Orders</a>
       <a href="{{ url_for('admin.orders', view='drafts') }}">Draft Orders</a>
       <a href="{{ url_for('admin.edit_order') }}">Create Order</a>
-      <a href="{{ url_for('fulfillment.index') }}">Fulfillment</a>
+      <a href="{{ url_for('fulfillment.index') }}">Order workflow</a>
       <a href="{{ url_for('admin.orders', view='production') }}">Production Backlog</a>
       <a href="{{ url_for('admin.inventory') }}">Inventory</a>
       <a href="{{ url_for('customers.admin_customers') }}">Customers</a>

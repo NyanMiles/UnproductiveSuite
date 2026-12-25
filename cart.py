@@ -3,11 +3,13 @@ import secrets
 from decimal import Decimal, localcontext
 
 import click
-from flask import Blueprint, abort, current_app, flash, g, redirect, render_template, request, url_for
+from flask import Blueprint, abort, current_app, flash, g, redirect, render_template, request, session, url_for
 from itsdangerous import BadSignature, URLSafeSerializer
 
 from catalog import check_csrf, database
-from customers import customer_required
+from customer_data import digest
+import customers
+from customers import COOKIE_NAME, customer_required
 
 
 cart_bp = Blueprint("cart", __name__, url_prefix="/catalog")
@@ -42,6 +44,22 @@ def init_cart():
             ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4
         """)
         db.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS shop_guest_carts (
+                token_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+                updated_at DATETIME NOT NULL,
+                INDEX (updated_at)
+            ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4
+        """)
+        db.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS shop_guest_cart_items (
+                token_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                product_id INT UNSIGNED NOT NULL,
+                quantity INT UNSIGNED NOT NULL,
+                PRIMARY KEY (token_hash, product_id),
+                FOREIGN KEY (token_hash) REFERENCES shop_guest_carts(token_hash) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4
+        """)
+        db.cursor.execute("""
             CREATE TABLE IF NOT EXISTS shop_orders (
                 id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
                 customer_id BIGINT UNSIGNED NOT NULL,
@@ -51,7 +69,7 @@ def init_cart():
                 customer_name VARCHAR(150) NULL,
                 customer_phone VARCHAR(16) NULL,
                 comments TEXT NULL,
-                status VARCHAR(32) NOT NULL DEFAULT 'PENDING_REVIEW',
+                status VARCHAR(32) NOT NULL DEFAULT 'NEW',
                 source VARCHAR(32) NOT NULL DEFAULT 'WEBSITE',
                 customer_visible BOOLEAN NOT NULL DEFAULT TRUE,
                 draft_version BIGINT UNSIGNED NOT NULL DEFAULT 0,
@@ -76,7 +94,7 @@ def init_cart():
             ("customer_name", "VARCHAR(150) NULL"),
             ("customer_phone", "VARCHAR(16) NULL"),
             ("comments", "TEXT NULL"),
-            ("status", "VARCHAR(32) NOT NULL DEFAULT 'PENDING_REVIEW'"),
+            ("status", "VARCHAR(32) NOT NULL DEFAULT 'NEW'"),
             ("source", "VARCHAR(32) NOT NULL DEFAULT 'WEBSITE'"),
             ("customer_visible", "BOOLEAN NOT NULL DEFAULT TRUE"),
             ("draft_version", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),
@@ -141,22 +159,36 @@ def init_cart():
                 INDEX (order_id, id)
             ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4
         """)
-        db.cursor.execute(
-            "UPDATE shop_order_items i JOIN shop_orders o ON o.id=i.order_id "
-            "SET i.prepared_quantity=i.quantity WHERE o.status='FULFILLED'"
-        )
-        db.cursor.execute(
-            "UPDATE shop_orders SET "
-            "fulfillment_status=CASE status WHEN 'IN_PRODUCTION' THEN 'IN_PRODUCTION' "
-            "WHEN 'READY_FOR_FULFILLMENT' THEN 'READY_TO_PREPARE' "
-            "WHEN 'FULFILLED' THEN 'FULFILLED' ELSE fulfillment_status END, "
-            "status=CASE WHEN status IN ('IN_PRODUCTION','READY_FOR_FULFILLMENT') THEN 'CONFIRMED' "
-            "WHEN status='FULFILLED' THEN 'COMPLETED' ELSE status END "
-            "WHERE status IN ('IN_PRODUCTION','READY_FOR_FULFILLMENT','FULFILLED')"
-        )
-        db.cursor.execute(
-            "UPDATE shop_orders SET created_by='ADMIN', source='OTHER' WHERE source='ADMIN'"
-        )
+        db.cursor.execute("SELECT version FROM shop_schema_migrations WHERE version=%s", (2,))
+        if not db.cursor.fetchone():
+            db.cursor.execute(
+                "UPDATE shop_order_items i JOIN shop_orders o ON o.id=i.order_id "
+                "SET i.prepared_quantity=i.quantity WHERE o.status='FULFILLED'"
+            )
+            db.cursor.execute(
+                "UPDATE shop_orders SET "
+                "fulfillment_status=CASE status WHEN 'IN_PRODUCTION' THEN 'IN_PRODUCTION' "
+                "WHEN 'READY_FOR_FULFILLMENT' THEN 'READY_TO_PREPARE' "
+                "WHEN 'FULFILLED' THEN 'FULFILLED' ELSE fulfillment_status END, "
+                "status=CASE WHEN status IN ('IN_PRODUCTION','READY_FOR_FULFILLMENT') THEN 'CONFIRMED' "
+                "WHEN status='FULFILLED' THEN 'COMPLETED' ELSE status END "
+                "WHERE status IN ('IN_PRODUCTION','READY_FOR_FULFILLMENT','FULFILLED')"
+            )
+            db.cursor.execute(
+                "UPDATE shop_orders SET created_by='ADMIN', source='OTHER' WHERE source='ADMIN'"
+            )
+            db.cursor.execute(
+                "UPDATE shop_orders SET status=CASE "
+                "WHEN status='PENDING_REVIEW' THEN 'NEW' "
+                "WHEN status='COMPLETED' THEN 'DELIVERED' "
+                "WHEN status='CONFIRMED' AND fulfillment_status IN ('READY_FOR_DELIVERY','SCHEDULED') THEN 'FULFILLED' "
+                "WHEN status='CONFIRMED' AND fulfillment_status IN ('IN_PRODUCTION','READY_TO_PREPARE') THEN 'PREPARING' "
+                "WHEN status='CONFIRMED' THEN 'NEW' ELSE status END "
+                "WHERE status IN ('PENDING_REVIEW','CONFIRMED','COMPLETED')"
+            )
+            db.cursor.execute(
+                "INSERT INTO shop_schema_migrations (version, applied_at) VALUES (%s, UTC_TIMESTAMP())", (2,),
+            )
         db.connection.commit()
     click.echo("Cart and order tables are ready.")
 
@@ -194,6 +226,84 @@ def read_items(cursor, customer_id):
         "SELECT i.product_id, i.quantity, p.name, p.price, p.available "
         "FROM shop_cart_items i LEFT JOIN catalog_products p ON p.id=i.product_id "
         "WHERE i.customer_id=%s ORDER BY i.product_id", (customer_id,),
+    )
+    return cursor.fetchall()
+
+
+def guest_key(create=False):
+    token = session.get("guest_cart")
+    if not token and create:
+        token = secrets.token_urlsafe(32)
+        session["guest_cart"] = token
+    return digest(token) if token else None
+
+
+def lock_guest_cart(cursor, key):
+    cursor.execute(
+        "INSERT INTO shop_guest_carts (token_hash, updated_at) VALUES (%s, UTC_TIMESTAMP()) "
+        "ON DUPLICATE KEY UPDATE updated_at=VALUES(updated_at)", (key,),
+    )
+    cursor.execute("SELECT token_hash FROM shop_guest_carts WHERE token_hash=%s FOR UPDATE", (key,))
+    cursor.fetchone()
+
+
+def merge_guest_cart(customer_id, key):
+    with database() as db:
+        lock_cart(db.cursor, customer_id)
+        db.cursor.execute("SELECT token_hash FROM shop_guest_carts WHERE token_hash=%s FOR UPDATE", (key,))
+        if db.cursor.fetchone():
+            db.cursor.execute(
+                "SELECT product_id, quantity FROM shop_guest_cart_items WHERE token_hash=%s ORDER BY product_id",
+                (key,),
+            )
+            guest_items = db.cursor.fetchall()
+            for item in guest_items:
+                db.cursor.execute(
+                    "SELECT quantity FROM shop_cart_items WHERE customer_id=%s AND product_id=%s",
+                    (customer_id, item["product_id"]),
+                )
+                existing = db.cursor.fetchone()
+                quantity = item["quantity"] + (existing["quantity"] if existing else 0)
+                if quantity > MAX_QUANTITY:
+                    raise ValueError("The combined quantity exceeds the maximum. Adjust your guest cart before checkout.")
+                db.cursor.execute(
+                    "INSERT INTO shop_cart_items (customer_id, product_id, quantity) VALUES (%s, %s, %s) "
+                    "ON DUPLICATE KEY UPDATE quantity=VALUES(quantity)",
+                    (customer_id, item["product_id"], quantity),
+                )
+            if guest_items:
+                change_revision(db.cursor, customer_id)
+            db.cursor.execute("DELETE FROM shop_guest_cart_items WHERE token_hash=%s", (key,))
+            db.cursor.execute("DELETE FROM shop_guest_carts WHERE token_hash=%s", (key,))
+        db.connection.commit()
+    session.pop("guest_cart", None)
+
+
+def cart_owner(create=False):
+    if g.customer:
+        return "shop_cart_items", "customer_id", g.customer["id"]
+    return "shop_guest_cart_items", "token_hash", guest_key(create)
+
+
+def lock_owner(cursor, owner):
+    if g.customer:
+        lock_cart(cursor, owner)
+    else:
+        lock_guest_cart(cursor, owner)
+
+
+def owner_changed(cursor, owner):
+    if g.customer:
+        change_revision(cursor, owner)
+
+
+def read_owner_items(cursor, table, column, owner):
+    if g.customer:
+        return read_items(cursor, owner)
+    cursor.execute(
+        f"SELECT i.product_id, i.quantity, p.name, p.price, p.available FROM {table} i "
+        f"LEFT JOIN catalog_products p ON p.id=i.product_id WHERE i.{column}=%s ORDER BY i.product_id",
+        (owner,),
     )
     return cursor.fetchall()
 
@@ -252,6 +362,20 @@ def available_product(cursor, product_id):
 def require_session_config():
     if not current_app.secret_key:
         abort(503, description="Customer accounts are not configured.")
+    if request.endpoint in {"cart.index", "cart.add", "cart.update", "cart.remove", "cart.clear",
+                            "cart.review_checkout"}:
+        if request.method == "POST":
+            check_csrf()
+        g.customer = customers.get_session_customer(request.cookies.get(COOKIE_NAME))
+        g.merge_blocked = False
+        key = guest_key()
+        if g.customer and key:
+            try:
+                merge_guest_cart(g.customer["id"], key)
+            except ValueError as exc:
+                flash(str(exc), "error")
+                g.customer = None
+                g.merge_blocked = True
 
 
 @cart_bp.after_request
@@ -261,12 +385,14 @@ def prevent_caching(response):
 
 
 @cart_bp.get("/cart")
-@customer_required
 def index():
-    with database() as db:
-        lock_cart(db.cursor, g.customer["id"])
-        items = read_items(db.cursor, g.customer["id"])
-        db.connection.commit()
+    table, column, owner = cart_owner()
+    items = []
+    if owner is not None:
+        with database() as db:
+            lock_owner(db.cursor, owner)
+            items = read_owner_items(db.cursor, table, column, owner)
+            db.connection.commit()
     for item in items:
         item["subtotal"] = item["price"] * item["quantity"] if item["price"] is not None else None
     valid = bool(items) and all(item["name"] is not None and item["available"] for item in items)
@@ -276,57 +402,59 @@ def index():
 
 
 @cart_bp.post("/cart/add/<int:product_id>")
-@customer_required
 def add(product_id):
     check_csrf()
     try:
         quantity = quantity_from_form()
+        table, column, owner = cart_owner(create=True)
         with database() as db:
-            lock_cart(db.cursor, g.customer["id"])
+            lock_owner(db.cursor, owner)
             available_product(db.cursor, product_id)
             db.cursor.execute(
-                "SELECT quantity FROM shop_cart_items WHERE customer_id=%s AND product_id=%s",
-                (g.customer["id"], product_id),
+                f"SELECT quantity FROM {table} WHERE {column}=%s AND product_id=%s",
+                (owner, product_id),
             )
             item = db.cursor.fetchone()
             quantity += item["quantity"] if item else 0
             if quantity > MAX_QUANTITY:
                 raise ValueError(f"Quantity cannot exceed {MAX_QUANTITY}.")
             db.cursor.execute(
-                "INSERT INTO shop_cart_items (customer_id, product_id, quantity) VALUES (%s, %s, %s) "
-                "ON DUPLICATE KEY UPDATE quantity=VALUES(quantity)", (g.customer["id"], product_id, quantity),
+                f"INSERT INTO {table} ({column}, product_id, quantity) VALUES (%s, %s, %s) "
+                "ON DUPLICATE KEY UPDATE quantity=VALUES(quantity)", (owner, product_id, quantity),
             )
-            change_revision(db.cursor, g.customer["id"])
+            owner_changed(db.cursor, owner)
             db.connection.commit()
     except ValueError as exc:
         flash(str(exc), "error")
     else:
         flash("Product added to your cart.", "success")
-    return redirect(url_for("cart.index"))
+    return redirect(url_for("catalog.index") + "#collection")
 
 
 @cart_bp.post("/cart/update/<int:product_id>")
-@customer_required
 def update(product_id):
     check_csrf()
     try:
         quantity = quantity_from_form()
+        table, column, owner = cart_owner()
+        if owner is None:
+            raise ValueError("That product is not in your cart.")
         with database() as db:
-            lock_cart(db.cursor, g.customer["id"])
+            lock_owner(db.cursor, owner)
             available_product(db.cursor, product_id)
             db.cursor.execute(
-                "UPDATE shop_cart_items SET quantity=%s WHERE customer_id=%s AND product_id=%s",
-                (quantity, g.customer["id"], product_id),
+                f"UPDATE {table} SET quantity=%s WHERE {column}=%s AND product_id=%s",
+                (quantity, owner, product_id),
             )
             if not db.cursor.rowcount:
                 # MySQL may report zero affected rows when the quantity is unchanged.
                 db.cursor.execute(
-                    "SELECT product_id FROM shop_cart_items WHERE customer_id=%s AND product_id=%s",
-                    (g.customer["id"], product_id),
+                    f"SELECT product_id FROM {table} WHERE {column}=%s AND product_id=%s",
+                    (owner, product_id),
                 )
                 if not db.cursor.fetchone():
                     raise ValueError("That product is not in your cart.")
-            change_revision(db.cursor, g.customer["id"])
+            owner_changed(db.cursor, owner)
             db.connection.commit()
     except ValueError as exc:
         flash(str(exc), "error")
@@ -336,38 +464,44 @@ def update(product_id):
 
 
 @cart_bp.post("/cart/remove/<int:product_id>")
-@customer_required
 def remove(product_id):
     check_csrf()
-    with database() as db:
-        lock_cart(db.cursor, g.customer["id"])
-        db.cursor.execute(
-            "DELETE FROM shop_cart_items WHERE customer_id=%s AND product_id=%s",
-            (g.customer["id"], product_id),
-        )
-        if db.cursor.rowcount:
-            change_revision(db.cursor, g.customer["id"])
-        db.connection.commit()
+    table, column, owner = cart_owner()
+    if owner is not None:
+        with database() as db:
+            lock_owner(db.cursor, owner)
+            db.cursor.execute(
+                f"DELETE FROM {table} WHERE {column}=%s AND product_id=%s", (owner, product_id),
+            )
+            if db.cursor.rowcount:
+                owner_changed(db.cursor, owner)
+            db.connection.commit()
     return redirect(url_for("cart.index"))
 
 
 @cart_bp.post("/cart/clear")
-@customer_required
 def clear():
     check_csrf()
-    with database() as db:
-        lock_cart(db.cursor, g.customer["id"])
-        db.cursor.execute("DELETE FROM shop_cart_items WHERE customer_id=%s", (g.customer["id"],))
-        if db.cursor.rowcount:
-            change_revision(db.cursor, g.customer["id"])
-        db.connection.commit()
+    table, column, owner = cart_owner()
+    if owner is not None:
+        with database() as db:
+            lock_owner(db.cursor, owner)
+            db.cursor.execute(f"DELETE FROM {table} WHERE {column}=%s", (owner,))
+            if db.cursor.rowcount:
+                owner_changed(db.cursor, owner)
+            db.connection.commit()
     flash("Cart cleared.", "success")
     return redirect(url_for("cart.index"))
 
 
 @cart_bp.get("/checkout")
-@customer_required
 def review_checkout():
+    if not g.customer:
+        if g.merge_blocked:
+            return redirect(url_for("cart.index"))
+        session["checkout_after_login"] = True
+        flash("Sign in or create an account to complete your order.", "error")
+        return redirect(url_for("customers.login"))
     with database() as db:
         revision = lock_cart(db.cursor, g.customer["id"])
         items = read_items(db.cursor, g.customer["id"])
@@ -431,11 +565,11 @@ def checkout():
             "INSERT INTO shop_orders "
             "(customer_id, checkout_revision, currency, total, customer_name, customer_phone, "
             "comments, status, source, created_at) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING_REVIEW', 'WEBSITE', UTC_TIMESTAMP())",
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, 'NEW', 'WEBSITE', UTC_TIMESTAMP())",
             (customer_id, revision, currency, total, customer["name"], customer["phone"], comments or None),
         )
         order_id = db.cursor.lastrowid
-        record_status(db.cursor, order_id, None, "PENDING_REVIEW", "WEBSITE")
+        record_status(db.cursor, order_id, None, "NEW", "WEBSITE")
         for item in items:
             db.cursor.execute(
                 "INSERT INTO shop_order_items (order_id, product_id, name, quantity, unit_price) "
@@ -466,3 +600,16 @@ def order(order_id):
         )
         items = db.cursor.fetchall()
     return render_template("order.html", order=order, order_number=f"ORD-{order_id:08d}", items=items)
+
+
+@cart_bp.get("/orders")
+@customer_required
+def orders():
+    with database() as db:
+        db.cursor.execute(
+            "SELECT id, currency, total, status, created_at FROM shop_orders "
+            "WHERE customer_id=%s AND customer_visible=TRUE AND status<>'DRAFT' ORDER BY id DESC",
+            (g.customer["id"],),
+        )
+        orders = db.cursor.fetchall()
+    return render_template("customer_orders.html", orders=orders)

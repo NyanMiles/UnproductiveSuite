@@ -5,6 +5,7 @@ body{margin:0;background:var(--paper);color:var(--ink);font-family:Arial,sans-se
 a{color:inherit;text-decoration:none}
 button,input,textarea,select{font:inherit}
 button,a{touch-action:manipulation}
+[hidden]{display:none!important}
 .site-header{border-bottom:1px solid var(--line);background:#fafaf5}
 .header-inner{max-width:1320px;height:76px;margin:auto;padding:0 6%;display:flex;align-items:center;justify-content:space-between}
 .brand{display:flex;align-items:center;gap:12px;font-size:10px;font-weight:bold;letter-spacing:.15em}
@@ -66,6 +67,13 @@ button,a{touch-action:manipulation}
 .admin-item h2{margin:7px 0;font:normal 23px var(--serif)}
 .admin-category{font-size:9px;color:#8a998e;letter-spacing:.12em;text-transform:uppercase}
 .admin-actions{display:flex;align-items:center;gap:20px;font-size:12px}
+.editable-row{position:relative}
+.row-link::after{content:"";position:absolute;inset:0}
+.row-link:focus-visible{outline:2px solid var(--ink);outline-offset:4px}
+.editable-row form{position:relative;z-index:1}
+.admin-product{display:flex;align-items:center;gap:20px;min-width:0}
+.admin-thumbnail{width:72px;height:72px;flex:none;object-fit:cover;background:#e6ebe2}
+.admin-thumbnail-placeholder{display:grid;place-items:center;color:#a6b8a4;font-size:30px}
 .text-button{padding:0;border:0;background:none;color:#8c655b;cursor:pointer;font-size:12px}
 .logout-form{margin-top:30px}
 .back-link{display:inline-block;margin-bottom:32px;font-size:12px;color:#79877c}
@@ -73,6 +81,20 @@ button,a{touch-action:manipulation}
 .message{padding:12px 15px;background:#e7eee4;font-size:13px}
 .message.error{background:#f3e5e0;color:#814d40}
 .add-cart-form{margin-top:16px}
+.open-product-dialog{margin-top:16px}
+.product-dialog{position:fixed;max-width:560px;width:calc(100% - 32px);max-height:90vh;overflow:auto;border:0;padding:32px;background:var(--paper);color:var(--ink)}
+.product-dialog::backdrop{background:rgba(20,35,27,.65)}
+.product-dialog.dialog-fallback{position:static;width:auto;max-height:none;padding:16px;border:1px solid var(--line)}
+.dialog-fallback .quantity-control button{display:none}
+.product-dialog>img{display:block;width:100%;max-height:300px;object-fit:contain;background:#e6ebe2}
+.product-dialog h2{font:normal 32px var(--serif);margin:12px 0}
+.dialog-description{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
+.dialog-close{position:sticky;top:0;float:right;border:0;background:var(--ink);color:#fff;font-size:24px;width:36px;height:36px;cursor:pointer}
+.product-dialog .add-cart-form{display:grid;justify-items:start;gap:12px}
+.quantity-control{display:flex;align-items:stretch}
+.quantity-control button,.quantity-control input{width:48px;padding:10px;border:1px solid var(--line);background:#fff;text-align:center}
+.quantity-control button{cursor:pointer}
+.quantity-control input{width:100px}
 .cart-actions,.cart-actions form{display:flex;align-items:center;gap:12px}
 .cart-actions input{width:90px;padding:8px;border:1px solid var(--line)}
 .cart-warning{color:#8c655b}
@@ -106,4 +128,4 @@ button,a{touch-action:manipulation}
 @media(max-width:750px){.inventory-form,.admin-actions{flex-wrap:wrap}}
 @media(max-width:750px){.cart-item{align-items:flex-start;flex-direction:column}.cart-actions{flex-wrap:wrap}}
 @media(max-width:750px){.hero{grid-template-columns:1fr;gap:40px;padding-top:55px}.hero-art{min-height:260px}.art-circle{width:180px;height:180px}.art-sun{font-size:95px}.product-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.section-heading>p{display:none}.admin-heading{align-items:start;flex-direction:column}.header-inner nav{gap:20px}}
-@media(max-width:420px){.brand{font-size:9px}.header-inner nav{gap:12px}.hero h1{font-size:48px}.product-title{display:block}.product-title>span{display:block;margin-top:7px}.site-footer{flex-direction:column}.admin-actions{gap:12px}}
+@media(max-width:420px){.brand{font-size:9px}.header-inner{height:auto;min-height:76px;gap:12px;flex-wrap:wrap;padding-top:12px;padding-bottom:12px}.header-inner nav{gap:12px;flex-wrap:wrap}.hero h1{font-size:48px}.product-title{display:block}.product-title>span{display:block;margin-top:7px}.site-footer{flex-direction:column}.admin-actions{gap:12px}}

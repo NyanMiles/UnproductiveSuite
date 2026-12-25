@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
-from werkzeug.security import generate_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from customer_data import authenticate, digest, normalize_phone, register_customer, validate_pin
 from flask_app import app
@@ -230,6 +230,39 @@ class CustomerTests(unittest.TestCase):
         queries = [call.args[0] for call in db.cursor.execute.call_args_list]
         self.assertTrue(any(query.startswith("DELETE FROM shop_customer_sessions") for query in queries))
         self.assertTrue(any(query.startswith("INSERT INTO shop_customer_access_events") for query in queries))
+        db.connection.commit.assert_called_once()
+
+    def test_customer_changes_pin_only_with_current_pin_and_revokes_other_sessions(self):
+        db = MagicMock()
+        customer = {"pin_hash": generate_password_hash("1234", method="scrypt"), "login_enabled": True}
+
+        @contextmanager
+        def fake_database():
+            yield db
+
+        token = "b" * 43
+        self.client.set_cookie("customer_session", token)
+        with self.client.session_transaction() as state:
+            state["csrf_token"] = "test-token"
+        form = {"csrf_token": "test-token", "current_pin": "9999", "new_pin": "4321", "confirm_pin": "4321"}
+        with patch("customers.get_session_customer", return_value={"id": 4}), patch("customers.database", fake_database):
+            db.cursor.fetchone.return_value = customer
+            self.client.post("/catalog/account/pin", data=form)
+            db.connection.commit.assert_not_called()
+            form["current_pin"] = "1234"
+            form["confirm_pin"] = "4322"
+            self.client.post("/catalog/account/pin", data=form)
+            db.connection.commit.assert_not_called()
+            form["confirm_pin"] = "4321"
+            db.cursor.fetchone.side_effect = [customer, {"token_hash": digest(token)}]
+            response = self.client.post("/catalog/account/pin", data=form)
+            self.assertEqual(self.client.post("/catalog/account/pin").status_code, 400)
+        self.assertEqual(response.status_code, 302)
+        updates = [call.args for call in db.cursor.execute.call_args_list if call.args[0].startswith("UPDATE shop_customers")]
+        self.assertEqual(len(updates), 1)
+        self.assertTrue(check_password_hash(updates[0][1][0], "4321"))
+        deletes = [call.args for call in db.cursor.execute.call_args_list if call.args[0].startswith("DELETE FROM shop_customer_sessions")]
+        self.assertEqual(deletes[0][1], (4, digest(token)))
         db.connection.commit.assert_called_once()
 
 
