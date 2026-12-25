@@ -13,6 +13,10 @@
       <span><strong id="total-remaining">{{ state.remaining }}</strong> Remaining</span>
     </div>
   </div>
+  <p class="intro" id="fulfillment-readonly" role="status" {% if order.status in active_states %}hidden{% endif %}>
+    {% if order.status == 'DELIVERED' %}Delivered orders are read-only; their allocated stock has already been deducted.
+    {% elif order.status == 'CANCELLED' %}Cancelled orders are read-only; their allocations have been released.{% endif %}
+  </p>
   <p class="cart-warning" id="historical-warning" {% if not state.historical_incomplete %}hidden{% endif %}>Delivery history is incomplete; displayed quantities reflect recorded stock movements only.</p>
   <p class="cart-warning" id="reconciliation-warning" {% if not state.reconciliation_required %}hidden{% endif %}>Inventory or allocation data needs reconciliation before fulfillment can continue.</p>
   <p class="cart-warning" id="fulfillment-error" role="alert" hidden></p>

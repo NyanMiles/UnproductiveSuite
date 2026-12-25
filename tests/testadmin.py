@@ -601,7 +601,9 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT * FROM shop_order_allocations"), [])
         self.assertEqual(self.post(item_url, delta="-1", expected_quantity="0").status_code, 409)
         self.assertEqual(self.post("/catalog/admin/fulfillment/1/allocate-all").status_code, 409)
-        self.assertEqual(self.client.get("/catalog/admin/orders/1").status_code, 200)
+        delivered_page = self.client.get("/catalog/admin/orders/1")
+        self.assertEqual(delivered_page.status_code, 200)
+        self.assertIn(b"Delivered orders are read-only", delivered_page.data)
 
     def test_fulfillment_competing_orders_and_permissions(self):
         self.create(qty="1")
@@ -677,6 +679,7 @@ class AdminTests(unittest.TestCase):
         self.assertIn(b"Call before delivery", self.client.get("/catalog/admin/orders/1").data)
         self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW",
                   status="CANCELLED", reason="Customer request")
+        self.assertIn(b"Cancelled orders are read-only", self.client.get("/catalog/admin/orders/1").data)
         self.assertEqual(self.post("/catalog/admin/fulfillment/1/allocate-all").status_code, 409)
         self.assertEqual(self.post("/catalog/admin/fulfillment/1/deliver", actual_delivery_date="2027-01-01").status_code, 409)
         self.post("/catalog/admin/fulfillment/1/details", priority="LOW", estimated_delivery_date="")

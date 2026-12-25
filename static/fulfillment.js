@@ -34,6 +34,13 @@
     for (const name of ["ordered", "allocated", "remaining"]) {
       document.getElementById(`total-${name}`).textContent = state[name];
     }
+    const readonly = document.getElementById("fulfillment-readonly");
+    readonly.hidden = editable;
+    if (state.status === "DELIVERED") {
+      readonly.textContent = "Delivered orders are read-only; their allocated stock has already been deducted.";
+    } else if (state.status === "CANCELLED") {
+      readonly.textContent = "Cancelled orders are read-only; their allocations have been released.";
+    }
     document.getElementById("historical-warning").hidden = !state.historical_incomplete;
     document.getElementById("reconciliation-warning").hidden = !state.reconciliation_required;
     for (const item of state.items) {
