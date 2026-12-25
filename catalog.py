@@ -275,13 +275,13 @@ def delete(product_id):
             "AND NOT EXISTS (SELECT 1 FROM shop_production_batches b WHERE b.product_id=catalog_products.id "
             "AND b.status IN ('PLANNED','IN_PROGRESS')) "
             "AND NOT EXISTS (SELECT 1 FROM shop_order_items i JOIN shop_orders o ON o.id=i.order_id "
-            "WHERE i.product_id=catalog_products.id AND o.status='CONFIRMED')", (product_id,),
+            "WHERE i.product_id=catalog_products.id AND o.status IN ('NEW','PREPARING','FULFILLED','DELIVERED'))", (product_id,),
         )
         if not db.cursor.rowcount:
             db.cursor.execute("SELECT id FROM catalog_products WHERE id=%s", (product_id,))
             if not db.cursor.fetchone():
                 abort(404)
-            flash("Products with stock, active batches, or confirmed orders cannot be deleted.", "error")
+            flash("Products with stock, active batches, or active orders cannot be deleted.", "error")
             return redirect(url_for("catalog.admin"))
         db.connection.commit()
     flash("Product deleted.", "success")

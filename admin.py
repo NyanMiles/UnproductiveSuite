@@ -16,8 +16,10 @@ from customer_data import normalize_phone, validate_name, validate_pin
 admin_bp = Blueprint("admin", __name__, url_prefix="/catalog/admin")
 TRANSITIONS = {
     "DRAFT": ("CANCELLED",),
-    "PENDING_REVIEW": ("CONFIRMED", "REJECTED", "CANCELLED"),
-    "CONFIRMED": ("CANCELLED",),
+    "NEW": ("PREPARING", "CANCELLED"),
+    "PREPARING": ("FULFILLED", "NEW", "CANCELLED"),
+    "FULFILLED": ("DELIVERED", "PREPARING", "CANCELLED"),
+    "DELIVERED": ("CLOSED",),
 }
 SOURCES = ("WEBSITE", "WHATSAPP", "IN_PERSON", "PHONE", "OTHER")
 
@@ -26,11 +28,11 @@ class DuplicateCustomer(ValueError):
     pass
 ORDER_VIEWS = {
     "all": ("All Orders", ()),
-    "pending": ("Order Review · Pending Review", ("PENDING_REVIEW",)),
+    "pending": ("New Orders", ("NEW",)),
     "drafts": ("Draft Orders", ("DRAFT",)),
-    "production": ("Production Backlog", ("CONFIRMED",)),
-    "fulfillment": ("Fulfillment", ("CONFIRMED",)),
-    "history": ("Order History", ("COMPLETED", "REJECTED", "CANCELLED")),
+    "production": ("Production Backlog", ("NEW", "PREPARING")),
+    "fulfillment": ("Order workflow", ("NEW", "PREPARING", "FULFILLED", "DELIVERED")),
+    "history": ("Order History", ("CLOSED", "REJECTED", "CANCELLED")),
 }
 
 
@@ -67,7 +69,7 @@ def dashboard():
         customers = db.cursor.fetchone()["count"]
         db.cursor.execute(
             "SELECT COUNT(DISTINCT o.id) AS count FROM shop_orders o JOIN shop_order_items i ON i.order_id=o.id "
-            "WHERE o.status='CONFIRMED' AND i.prepared_quantity<i.quantity"
+            "WHERE o.status IN ('NEW','PREPARING') AND i.prepared_quantity<i.quantity"
         )
         backlog_count = db.cursor.fetchone()["count"]
     return render_template(
@@ -112,8 +114,8 @@ def orders():
 @admin_bp.get("/orders/<int:order_id>")
 @admin_required
 def order(order_id):
-    from fulfillment import METHODS, PAYMENTS, PRIORITIES, TRANSITIONS as FULFILLMENT_TRANSITIONS
-    from inventory import expired
+    from fulfillment import METHODS, PAYMENTS, PRIORITIES
+    from inventory import expired, lot_rows
 
     with database() as db:
         db.cursor.execute(
@@ -124,8 +126,9 @@ def order(order_id):
         if not order:
             abort(404)
         db.cursor.execute(
-            "SELECT product_id, name, quantity, unit_price, prepared_quantity "
-            "FROM shop_order_items WHERE order_id=%s ORDER BY product_id",
+            "SELECT i.product_id, i.name, i.quantity, i.unit_price, i.prepared_quantity, p.image_url "
+            "FROM shop_order_items i LEFT JOIN catalog_products p ON p.id=i.product_id "
+            "WHERE i.order_id=%s ORDER BY i.product_id",
             (order_id,),
         )
         items = db.cursor.fetchall()
@@ -146,6 +149,10 @@ def order(order_id):
             item["reserved"] = reservation.get("reserved", 0)
             item["allocated"] = reservation.get("allocated", 0)
             item["expired_reserved"] = reservation.get("expired", 0)
+            item["available_stock"] = sum(
+                lot["quantity"] - lot["reserved"] for lot in lot_rows(db.cursor, item["product_id"])
+                if not expired(lot)
+            )
         db.cursor.execute(
             "SELECT previous_status, status, reason, actor, kind, created_at "
             "FROM shop_order_status_events WHERE order_id=%s ORDER BY id", (order_id,),
@@ -158,7 +165,6 @@ def order(order_id):
     return render_template(
         "admin_order.html", order=order, items=items, history=history, notes=notes,
         transitions=TRANSITIONS.get(order["status"], ()),
-        fulfillment_transitions=FULFILLMENT_TRANSITIONS.get(order["fulfillment_status"], ()),
         priorities=PRIORITIES, payments=PAYMENTS, delivery_methods=METHODS,
     )
 
@@ -186,7 +192,32 @@ def change_status(order_id):
         if order["status"] != expected:
             flash("The order changed. Review its current status before trying again.", "error")
             return redirect(url_for("admin.order", order_id=order_id))
-        if target == "CANCELLED":
+        if target == "FULFILLED":
+            db.cursor.execute(
+                "SELECT COUNT(*) AS items, COALESCE(SUM(quantity-prepared_quantity),0) AS outstanding "
+                "FROM shop_order_items WHERE order_id=%s", (order_id,),
+            )
+            progress = db.cursor.fetchone()
+            if not progress["items"] or progress["outstanding"]:
+                flash("All items must be fully prepared before fulfilling the order.", "error")
+                return redirect(url_for("admin.order", order_id=order_id))
+        if target == "DELIVERED":
+            try:
+                actual = parse_date(request.form.get("actual_delivery_date", "").strip())
+            except ValueError as exc:
+                flash(str(exc), "error")
+                return redirect(url_for("admin.order", order_id=order_id))
+            if not actual:
+                flash("Enter the actual delivery date.", "error")
+                return redirect(url_for("admin.order", order_id=order_id))
+            from inventory import consume_allocated
+            try:
+                consume_allocated(db.cursor, order_id)
+            except ValueError as exc:
+                flash(str(exc), "error")
+                return redirect(url_for("admin.order", order_id=order_id))
+            db.cursor.execute("UPDATE shop_orders SET actual_delivery_date=%s WHERE id=%s", (actual, order_id))
+        if target in ("CANCELLED", "CLOSED"):
             from inventory import release_order
             release_order(db.cursor, order_id)
         db.cursor.execute("UPDATE shop_orders SET status=%s WHERE id=%s", (target, order_id))
@@ -280,7 +311,7 @@ def form_data(order_id):
             ("%" + query + "%", "%" + query + "%"),
         )
         customers = db.cursor.fetchall()
-        db.cursor.execute("SELECT id, name, price, available FROM catalog_products ORDER BY name, id")
+        db.cursor.execute("SELECT id, name, price, image_url, available FROM catalog_products ORDER BY name, id")
         products = list(db.cursor.fetchall())
     signed_products = {
         str(product["id"]): [product["name"], str(product["price"]), bool(product["available"])]
@@ -291,7 +322,7 @@ def form_data(order_id):
         if item["product_id"] not in known_ids:
             products.append({
                 "id": item["product_id"], "name": item["name"],
-                "price": item["unit_price"], "available": False,
+                "price": item["unit_price"], "image_url": None, "available": False,
             })
     quantities = {item["product_id"]: item["quantity"] for item in saved_items}
     prices = {item["product_id"]: item["unit_price"] for item in saved_items}
@@ -324,7 +355,7 @@ def parse_price(raw):
 
 
 def save_order(order_id, token, customer_data, quantities, comments, action, reviewed_products, draft_version, details):
-    if action not in ("DRAFT", "PENDING_REVIEW", "CONFIRMED"):
+    if action not in ("DRAFT", "NEW"):
         raise ValueError("Choose whether to save a draft or create an order.")
     if action != "DRAFT" and not quantities:
         raise ValueError("Add at least one product before submitting the order.")

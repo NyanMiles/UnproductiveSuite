@@ -5,10 +5,10 @@
   <p class="eyebrow">ADMINISTRATION</p>
   <h1>Dashboard<span class="accent">.</span></h1>
   <div class="dashboard-grid">
-    <a href="{{ url_for('admin.orders', view='pending') }}"><strong>{{ counts.get('PENDING_REVIEW', 0) }}</strong><span>Pending review</span></a>
+    <a href="{{ url_for('admin.orders', view='pending') }}"><strong>{{ counts.get('NEW', 0) }}</strong><span>New orders</span></a>
     <a href="{{ url_for('admin.orders', view='drafts') }}"><strong>{{ counts.get('DRAFT', 0) }}</strong><span>Draft orders</span></a>
     <a href="{{ url_for('production.backlog') }}"><strong>{{ backlog_count }}</strong><span>Orders with outstanding units</span></a>
-    <a href="{{ url_for('fulfillment.index') }}"><strong>{{ counts.get('CONFIRMED', 0) }}</strong><span>Available for fulfillment</span></a>
+    <a href="{{ url_for('fulfillment.index') }}"><strong>{{ counts.get('NEW', 0) + counts.get('PREPARING', 0) + counts.get('FULFILLED', 0) + counts.get('DELIVERED', 0) }}</strong><span>Active orders</span></a>
     <a href="{{ url_for('catalog.admin') }}"><strong>{{ products }}</strong><span>Products</span></a>
     <a href="{{ url_for('customers.admin_customers') }}"><strong>{{ customers }}</strong><span>Customers</span></a>
   </div>

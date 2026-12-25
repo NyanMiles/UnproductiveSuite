@@ -9,24 +9,13 @@ from catalog import admin_required, check_csrf, database
 
 
 fulfillment_bp = Blueprint("fulfillment", __name__, url_prefix="/catalog/admin/fulfillment")
-STATES = (
-    "UNFULFILLED", "PENDING_PRODUCTION", "IN_PRODUCTION", "READY_TO_PREPARE",
-    "READY_FOR_DELIVERY", "SCHEDULED", "FULFILLED",
-)
-TRANSITIONS = {
-    "UNFULFILLED": ("PENDING_PRODUCTION", "IN_PRODUCTION", "READY_TO_PREPARE", "READY_FOR_DELIVERY"),
-    "PENDING_PRODUCTION": ("UNFULFILLED", "IN_PRODUCTION", "READY_TO_PREPARE"),
-    "IN_PRODUCTION": ("PENDING_PRODUCTION", "READY_TO_PREPARE"),
-    "READY_TO_PREPARE": ("UNFULFILLED", "PENDING_PRODUCTION", "IN_PRODUCTION", "READY_FOR_DELIVERY"),
-    "READY_FOR_DELIVERY": ("READY_TO_PREPARE", "SCHEDULED", "FULFILLED"),
-    "SCHEDULED": ("READY_FOR_DELIVERY", "FULFILLED"),
-}
+STATES = ("NEW", "PREPARING", "FULFILLED", "DELIVERED", "CLOSED")
 PRIORITIES = ("LOW", "NORMAL", "HIGH", "URGENT")
 PAYMENTS = ("UNPAID", "PARTIALLY_PAID", "PAID", "REFUNDED")
 METHODS = ("PICKUP", "PERSONAL_DELIVERY", "OTHER")
 SORTS = {
     "order": "o.id", "customer": "c.name", "source": "o.source",
-    "status": "o.fulfillment_status", "created": "o.created_at",
+    "status": "o.status", "created": "o.created_at",
     "estimated": "o.estimated_delivery_date", "scheduled": "o.scheduled_delivery_date",
     "priority": "CASE o.priority WHEN 'URGENT' THEN 4 WHEN 'HIGH' THEN 3 WHEN 'NORMAL' THEN 2 ELSE 1 END",
     "product": "(SELECT MIN(i.name) FROM shop_order_items i WHERE i.order_id=o.id)",
@@ -51,7 +40,7 @@ def index():
         "number", "customer", "source", "status", "created", "estimated", "scheduled", "priority", "product",
         "scheduled_only",
     )}
-    where = ["o.status='CONFIRMED'"]
+    where = ["o.status IN ('NEW','PREPARING','FULFILLED','DELIVERED')"]
     values = []
     if filters["scheduled_only"]:
         if filters["scheduled_only"] != "1":
@@ -67,7 +56,7 @@ def index():
         where.append("(c.name LIKE %s OR c.phone LIKE %s OR o.customer_name LIKE %s OR o.customer_phone LIKE %s)")
         values.extend(["%" + filters["customer"] + "%"] * 4)
     for key, allowed, column in (
-        ("source", SOURCES, "o.source"), ("status", STATES[:-1], "o.fulfillment_status"),
+        ("source", SOURCES, "o.source"), ("status", STATES[:-1], "o.status"),
         ("priority", PRIORITIES, "o.priority"),
     ):
         if filters[key]:
@@ -90,7 +79,7 @@ def index():
         where.append("EXISTS (SELECT 1 FROM shop_order_items f WHERE f.order_id=o.id AND f.name LIKE %s)")
         values.append("%" + filters["product"] + "%")
     query = (
-        "SELECT o.id, o.customer_name, o.customer_phone, o.source, o.fulfillment_status, o.priority, "
+        "SELECT o.id, o.customer_name, o.customer_phone, o.source, o.status, o.priority, "
         "o.created_at, o.estimated_delivery_date, o.scheduled_delivery_date, c.name AS account_name, "
         "COALESCE((SELECT SUM(i.quantity-i.prepared_quantity) FROM shop_order_items i WHERE i.order_id=o.id),0) "
         "AS outstanding FROM shop_orders o JOIN shop_customers c ON c.id=o.customer_id WHERE "
@@ -100,20 +89,20 @@ def index():
         db.cursor.execute(query, tuple(values))
         orders = list(db.cursor.fetchall())
         db.cursor.execute(
-            "SELECT o.fulfillment_status, o.estimated_delivery_date, o.scheduled_delivery_date, "
+            "SELECT o.status, o.estimated_delivery_date, o.scheduled_delivery_date, "
             "COALESCE((SELECT SUM(i.quantity-i.prepared_quantity) FROM shop_order_items i WHERE i.order_id=o.id),0) "
-            "AS outstanding FROM shop_orders o WHERE o.status='CONFIRMED'"
+            "AS outstanding FROM shop_orders o WHERE o.status IN ('NEW','PREPARING','FULFILLED','DELIVERED')"
         )
         all_active = db.cursor.fetchall()
     today = datetime.utcnow().date()
     metrics = {
         "active": len(all_active),
-        "pending": sum(row["fulfillment_status"] == "PENDING_PRODUCTION" for row in all_active),
-        "production": sum(row["fulfillment_status"] == "IN_PRODUCTION" for row in all_active),
-        "ready": sum(row["fulfillment_status"] == "READY_FOR_DELIVERY" for row in all_active),
-        "scheduled": sum(row["fulfillment_status"] == "SCHEDULED" for row in all_active),
+        "pending": sum(row["status"] == "NEW" for row in all_active),
+        "production": sum(row["status"] == "PREPARING" for row in all_active),
+        "ready": sum(row["status"] == "FULFILLED" for row in all_active),
+        "scheduled": sum(bool(row["scheduled_delivery_date"]) and row["status"] != "DELIVERED" for row in all_active),
         "overdue": sum(
-            bool(row["scheduled_delivery_date"] or row["estimated_delivery_date"]) and
+            row["status"] != "DELIVERED" and bool(row["scheduled_delivery_date"] or row["estimated_delivery_date"]) and
             parse_date(str(row["scheduled_delivery_date"] or row["estimated_delivery_date"])) < today
             for row in all_active
         ),
@@ -127,7 +116,7 @@ def index():
 
 def locked_order(cursor, order_id):
     cursor.execute(
-        "SELECT id, status, fulfillment_status, payment_status, scheduled_delivery_date "
+        "SELECT id, status, payment_status, scheduled_delivery_date "
         "FROM shop_orders WHERE id=%s FOR UPDATE", (order_id,),
     )
     order = cursor.fetchone()
@@ -140,53 +129,7 @@ def locked_order(cursor, order_id):
 @admin_required
 def change_status(order_id):
     check_csrf()
-    expected = request.form.get("expected_status", "")
-    target = request.form.get("status", "")
-    if target not in TRANSITIONS.get(expected, ()):
-        abort(400, description="Invalid fulfillment transition.")
-    try:
-        actual = parse_date(request.form.get("actual_delivery_date", "").strip())
-    except ValueError as exc:
-        flash(str(exc), "error")
-        return redirect(url_for("admin.order", order_id=order_id))
-    with database() as db:
-        order = locked_order(db.cursor, order_id)
-        if order["status"] != "CONFIRMED" or order["fulfillment_status"] != expected:
-            flash("The order changed. Review it before updating fulfillment.", "error")
-            return redirect(url_for("admin.order", order_id=order_id))
-        if target in ("READY_FOR_DELIVERY", "SCHEDULED", "FULFILLED"):
-            db.cursor.execute(
-                "SELECT COUNT(*) AS items, COALESCE(SUM(quantity-prepared_quantity),0) AS outstanding "
-                "FROM shop_order_items WHERE order_id=%s", (order_id,),
-            )
-            progress = db.cursor.fetchone()
-            if not progress["items"] or progress["outstanding"]:
-                flash("All items must be fully prepared before the order is ready.", "error")
-                return redirect(url_for("admin.order", order_id=order_id))
-        if target == "SCHEDULED" and not order["scheduled_delivery_date"]:
-            flash("Set a confirmed delivery date before scheduling.", "error")
-            return redirect(url_for("admin.order", order_id=order_id))
-        if target == "FULFILLED" and not actual:
-            flash("Enter the actual delivery date before completing the order.", "error")
-            return redirect(url_for("admin.order", order_id=order_id))
-        if target == "FULFILLED":
-            from inventory import release_order
-            try:
-                release_order(db.cursor, order_id, consume=True)
-            except ValueError as exc:
-                flash(str(exc), "error")
-                return redirect(url_for("admin.order", order_id=order_id))
-        db.cursor.execute(
-            "UPDATE shop_orders SET fulfillment_status=%s, actual_delivery_date=%s WHERE id=%s",
-            (target, actual if target == "FULFILLED" else None, order_id),
-        )
-        record_status(db.cursor, order_id, expected, target, "ADMIN", kind="FULFILLMENT")
-        if target == "FULFILLED":
-            db.cursor.execute("UPDATE shop_orders SET status='COMPLETED' WHERE id=%s", (order_id,))
-            record_status(db.cursor, order_id, "CONFIRMED", "COMPLETED", "ADMIN")
-        db.connection.commit()
-    flash("Fulfillment updated.", "success")
-    return redirect(url_for("admin.order", order_id=order_id))
+    abort(410, description="Use the order status controls instead.")
 
 
 @fulfillment_bp.post("/<int:order_id>/items/<int:product_id>")
@@ -208,13 +151,13 @@ def update_item(order_id, product_id):
         item = db.cursor.fetchone()
         if not item:
             abort(404)
-        if order["status"] != "CONFIRMED" or item["prepared_quantity"] != int(expected):
+        if order["status"] not in ("NEW", "PREPARING", "FULFILLED") or item["prepared_quantity"] != int(expected):
             flash("The order or item changed. Review it before updating.", "error")
             return redirect(url_for("admin.order", order_id=order_id))
         if int(raw) > item["quantity"]:
             flash("Prepared quantity cannot exceed the ordered quantity.", "error")
             return redirect(url_for("admin.order", order_id=order_id))
-        if order["fulfillment_status"] in ("READY_FOR_DELIVERY", "SCHEDULED") and int(raw) < item["quantity"]:
+        if order["status"] == "FULFILLED" and int(raw) < item["quantity"]:
             flash("Move the order back to preparation before reducing prepared quantities.", "error")
             return redirect(url_for("admin.order", order_id=order_id))
         db.cursor.execute(
@@ -235,8 +178,8 @@ def set_priority(order_id):
         abort(400, description="Invalid priority.")
     with database() as db:
         order = locked_order(db.cursor, order_id)
-        if order["status"] != "CONFIRMED":
-            abort(409, description="Only active confirmed orders have fulfillment priority.")
+        if order["status"] not in ("NEW", "PREPARING", "FULFILLED", "DELIVERED"):
+            abort(409, description="Only active orders have priority.")
         db.cursor.execute("UPDATE shop_orders SET priority=%s WHERE id=%s", (priority, order_id))
         db.connection.commit()
     flash("Priority updated.", "success")
@@ -281,11 +224,8 @@ def set_delivery(order_id):
         return redirect(url_for("admin.order", order_id=order_id))
     with database() as db:
         order = locked_order(db.cursor, order_id)
-        if order["status"] != "CONFIRMED":
-            abort(409, description="Delivery details can only be changed on confirmed orders.")
-        if order["fulfillment_status"] == "SCHEDULED" and not scheduled:
-            flash("A scheduled order must have a delivery date.", "error")
-            return redirect(url_for("admin.order", order_id=order_id))
+        if order["status"] not in ("NEW", "PREPARING", "FULFILLED", "DELIVERED"):
+            abort(409, description="Delivery details can only be changed on active orders.")
         db.cursor.execute(
             "UPDATE shop_orders SET estimated_delivery_date=%s, scheduled_delivery_date=%s, "
             "delivery_method=%s, delivery_notes=%s WHERE id=%s",

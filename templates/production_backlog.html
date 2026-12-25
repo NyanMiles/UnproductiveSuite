@@ -3,7 +3,7 @@
 {% block content %}
 <section class="admin-page">
   <h1>Production backlog<span class="accent">.</span></h1>
-  <p>Confirmed demand only. Reservations cover outstanding units first. Active batches do not reduce the requirement; accepted completed batches enter inventory once.</p>
+  <p>New and preparing orders only. Reservations cover outstanding units first. Active batches do not reduce the requirement; accepted completed batches enter inventory once.</p>
   <p><a href="{{ url_for('production.batches') }}">Production batch history →</a></p>
   <form method="get" class="inventory-form">
     <label>Product <input name="product" value="{{ product_filter }}"></label>
@@ -14,7 +14,7 @@
     <article class="admin-item">
       <div>
         <h2>{{ group.name }}</h2>
-        <p>Confirmed: {{ group.demand }} · Prepared: {{ group.prepared }} · Outstanding: {{ group.outstanding }}</p>
+        <p>Ordered: {{ group.demand }} · Prepared: {{ group.prepared }} · Outstanding: {{ group.outstanding }}</p>
         <p>Available unreserved: {{ group.available }} · Reserved: {{ group.reserved }} · Required for production: <strong>{{ group.required }}</strong></p>
         <p>Earliest delivery: {{ group.earliest or 'Not assigned' }}</p>
         <form method="post" action="{{ url_for('production.priority', product_id=group.id) }}">
@@ -35,6 +35,6 @@
         </form>
       </div>
     </article>
-  {% else %}<p>No confirmed demand matches these filters.</p>{% endfor %}
+  {% else %}<p>No active demand matches these filters.</p>{% endfor %}
 </section>
 {% endblock %}

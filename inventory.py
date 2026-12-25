@@ -153,6 +153,38 @@ def release_order(cursor, order_id, consume=False):
     cursor.execute("DELETE FROM shop_stock_reservations WHERE order_id=%s", (order_id,))
 
 
+def consume_allocated(cursor, order_id):
+    cursor.execute(
+        "SELECT r.lot_id, r.quantity, r.allocated, l.product_id, l.expiration_date "
+        "FROM shop_stock_reservations r JOIN shop_stock_lots l ON l.id=r.lot_id "
+        "WHERE r.order_id=%s ORDER BY l.product_id, l.id FOR UPDATE", (order_id,),
+    )
+    reservations = list(cursor.fetchall())
+    if any(row["allocated"] and expired(row) for row in reservations):
+        raise ValueError("Allocated stock has expired. Release or replace it before delivery.")
+    for row in reservations:
+        if not row["allocated"]:
+            continue
+        cursor.execute(
+            "UPDATE shop_stock_lots SET quantity=quantity-%s WHERE id=%s AND quantity >= %s",
+            (row["allocated"], row["lot_id"], row["allocated"]),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("Stock changed. Review the order before delivery.")
+        event(cursor, row["product_id"], row["lot_id"], "CONSUME", -row["allocated"], order_id)
+        remaining = row["quantity"] - row["allocated"]
+        if remaining:
+            cursor.execute(
+                "UPDATE shop_stock_reservations SET quantity=%s, allocated=0 WHERE order_id=%s AND lot_id=%s",
+                (remaining, order_id, row["lot_id"]),
+            )
+        else:
+            cursor.execute(
+                "DELETE FROM shop_stock_reservations WHERE order_id=%s AND lot_id=%s",
+                (order_id, row["lot_id"]),
+            )
+
+
 @inventory_bp.after_request
 def prevent_caching(response):
     response.headers["Cache-Control"] = "no-store"
@@ -168,10 +200,10 @@ def index():
         abort(400, description="Invalid page.")
     page = int(raw_page)
     with database() as db:
-        db.cursor.execute("SELECT id, name, available FROM catalog_products ORDER BY name, id")
+        db.cursor.execute("SELECT id, name, image_url, available FROM catalog_products ORDER BY name, id")
         products = list(db.cursor.fetchall())
         db.cursor.execute(
-            "SELECT a.product_id AS id, a.name, 0 AS available FROM shop_stock_archived_products a "
+            "SELECT a.product_id AS id, a.name, NULL AS image_url, 0 AS available FROM shop_stock_archived_products a "
             "LEFT JOIN catalog_products p ON p.id=a.product_id WHERE p.id IS NULL ORDER BY a.name, a.product_id"
         )
         products.extend(db.cursor.fetchall())
@@ -257,14 +289,23 @@ def reserve(order_id, product_id):
             order = db.cursor.fetchone()
             if not order:
                 abort(404)
-            if order["status"] != "CONFIRMED":
-                raise ValueError("Only confirmed orders may reserve stock.")
+            if order["status"] not in ("NEW", "PREPARING", "FULFILLED", "DELIVERED"):
+                raise ValueError("Only active orders may reserve stock.")
+            if order["status"] == "DELIVERED" and allocated:
+                raise ValueError("Delivered stock has already been consumed; only unallocated reservations can change.")
             lock_product(db.cursor, product_id)
             db.cursor.execute("SELECT quantity FROM shop_order_items WHERE order_id=%s AND product_id=%s", (order_id, product_id))
             item = db.cursor.fetchone()
             if not item:
                 abort(404)
-            if desired > item["quantity"]:
+            consumed = 0
+            if order["status"] == "DELIVERED":
+                db.cursor.execute(
+                    "SELECT COALESCE(-SUM(quantity),0) AS consumed FROM shop_stock_events "
+                    "WHERE order_id=%s AND product_id=%s AND action='CONSUME'", (order_id, product_id),
+                )
+                consumed = db.cursor.fetchone()["consumed"]
+            if desired > item["quantity"] - consumed:
                 raise ValueError("Reservations cannot exceed the ordered quantity.")
             lots = lot_rows(db.cursor, product_id)
             db.cursor.execute(

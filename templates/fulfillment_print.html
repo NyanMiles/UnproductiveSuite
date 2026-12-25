@@ -7,7 +7,7 @@
   <section class="print-order">
     <h1>ORD-{{ '%08d'|format(order.id) }}</h1>
     <p>{{ order.customer_name or order.account_name }} · {{ order.customer_phone or 'No phone' }}</p>
-    <p>{{ order.source }} · {{ order.status }} · {{ order.fulfillment_status }} · {{ order.payment_status }}</p>
+    <p>{{ order.source }} · {{ order.status }} · {{ order.payment_status }}</p>
     <p>Estimated: {{ order.estimated_delivery_date or 'Not assigned' }} · Scheduled: {{ order.scheduled_delivery_date or 'Not assigned' }} · Method: {{ order.delivery_method or 'Not assigned' }}</p>
     {% if order.delivery_notes %}<p>Delivery notes: {{ order.delivery_notes }}</p>{% endif %}
     {% if order.comments %}<p>Customer comments: {{ order.comments }}</p>{% endif %}

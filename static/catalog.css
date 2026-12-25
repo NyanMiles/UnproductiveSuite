@@ -72,8 +72,8 @@ button,a{touch-action:manipulation}
 .row-link:focus-visible{outline:2px solid var(--ink);outline-offset:4px}
 .editable-row form{position:relative;z-index:1}
 .admin-product{display:flex;align-items:center;gap:20px;min-width:0}
-.admin-thumbnail{width:72px;height:72px;flex:none;object-fit:cover;background:#e6ebe2}
-.admin-thumbnail-placeholder{display:grid;place-items:center;color:#a6b8a4;font-size:30px}
+.admin-thumbnail{width:48px;height:48px;flex:none;object-fit:cover;background:#e6ebe2}
+.admin-thumbnail-placeholder{display:grid;place-items:center;color:#a6b8a4;font-size:22px}
 .text-button{padding:0;border:0;background:none;color:#8c655b;cursor:pointer;font-size:12px}
 .logout-form{margin-top:30px}
 .back-link{display:inline-block;margin-bottom:32px;font-size:12px;color:#79877c}
@@ -82,11 +82,11 @@ button,a{touch-action:manipulation}
 .message.error{background:#f3e5e0;color:#814d40}
 .add-cart-form{margin-top:16px}
 .open-product-dialog{margin-top:16px}
-.product-dialog{position:fixed;max-width:560px;width:calc(100% - 32px);max-height:90vh;overflow:auto;border:0;padding:32px;background:var(--paper);color:var(--ink)}
+.product-dialog{position:fixed;max-width:420px;width:calc(100% - 32px);max-height:90vh;overflow:auto;border:0;padding:24px;background:var(--paper);color:var(--ink)}
 .product-dialog::backdrop{background:rgba(20,35,27,.65)}
 .product-dialog.dialog-fallback{position:static;width:auto;max-height:none;padding:16px;border:1px solid var(--line)}
 .dialog-fallback .quantity-control button{display:none}
-.product-dialog>img{display:block;width:100%;max-height:300px;object-fit:contain;background:#e6ebe2}
+.product-dialog>img{display:block;width:120px;height:120px;max-width:100%;object-fit:contain;background:#e6ebe2}
 .product-dialog h2{font:normal 32px var(--serif);margin:12px 0}
 .dialog-description{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
 .dialog-close{position:sticky;top:0;float:right;border:0;background:var(--ink);color:#fff;font-size:24px;width:36px;height:36px;cursor:pointer}

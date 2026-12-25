@@ -29,7 +29,7 @@ def backlog():
         db.cursor.execute(
             "SELECT i.product_id, i.name, i.quantity, i.prepared_quantity, o.id AS order_id, "
             "o.customer_name, o.estimated_delivery_date, o.scheduled_delivery_date "
-            "FROM shop_order_items i JOIN shop_orders o ON o.id=i.order_id WHERE o.status='CONFIRMED' "
+            "FROM shop_order_items i JOIN shop_orders o ON o.id=i.order_id WHERE o.status IN ('NEW','PREPARING') "
             "ORDER BY i.product_id, o.id"
         )
         items = db.cursor.fetchall()
@@ -122,8 +122,8 @@ def batches():
                         "WHERE o.id=%s AND i.product_id=%s FOR UPDATE", (order_id, product_id),
                     )
                     order = db.cursor.fetchone()
-                    if not order or order["status"] != "CONFIRMED":
-                        raise ValueError("Selected orders must be confirmed and contain the product.")
+                    if not order or order["status"] not in ("NEW", "PREPARING"):
+                        raise ValueError("Selected orders must be new or preparing and contain the product.")
                 product = lock_product(db.cursor, product_id)
                 db.cursor.execute(
                     "INSERT INTO shop_production_batches "
