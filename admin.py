@@ -1,5 +1,5 @@
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 import click
@@ -113,8 +113,7 @@ def orders():
 @admin_bp.get("/orders/<int:order_id>")
 @admin_required
 def order(order_id):
-    from fulfillment import METHODS, PAYMENTS, PRIORITIES
-    from inventory import lot_rows
+    from fulfillment import ACTIVE_STATES, METHODS, PAYMENTS, PRIORITIES, fulfillment_state
 
     with database() as db:
         db.cursor.execute(
@@ -131,19 +130,9 @@ def order(order_id):
             (order_id,),
         )
         items = db.cursor.fetchall()
-        db.cursor.execute(
-            "SELECT l.product_id, r.quantity "
-            "FROM shop_order_allocations r JOIN shop_stock_lots l ON l.id=r.lot_id "
-            "WHERE r.order_id=%s", (order_id,),
-        )
-        reservations = {}
-        for row in db.cursor.fetchall():
-            reservations[row["product_id"]] = reservations.get(row["product_id"], 0) + row["quantity"]
-        for item in items:
-            item["allocated"] = reservations.get(item["product_id"], 0)
-            item["available_stock"] = sum(
-                lot["quantity"] - lot["reserved"] for lot in lot_rows(db.cursor, item["product_id"])
-            )
+        state = None
+        if order["status"] != "DRAFT":
+            state, _ = fulfillment_state(db.cursor, order_id, order["status"])
         db.cursor.execute(
             "SELECT previous_status, status, reason, actor, kind, created_at "
             "FROM shop_order_status_events WHERE order_id=%s ORDER BY id", (order_id,),
@@ -157,6 +146,9 @@ def order(order_id):
         "admin_order.html", order=order, items=items, history=history, notes=notes,
         transitions=TRANSITIONS.get(order["status"], ()),
         priorities=PRIORITIES, payments=PAYMENTS, delivery_methods=METHODS,
+        state=state, active_states=ACTIVE_STATES, transition_map=TRANSITIONS,
+        item_prices={item["product_id"]: item["unit_price"] for item in items},
+        today=datetime.now(timezone.utc).date().isoformat(),
     )
 
 

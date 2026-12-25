@@ -13,9 +13,17 @@
   const refresh = document.getElementById("refresh-fulfillment");
   const deliver = document.getElementById("mark-delivered");
   const date = document.getElementById("fulfillment-delivery-date");
-  const fields = document.getElementById("fulfillment-details-fields");
   const csrf = document.getElementById("fulfillment-csrf").value;
+  const transitions = JSON.parse(root.dataset.transitions);
+  const statusForm = document.getElementById("order-status-form");
+  const cancelControls = document.getElementById("cancel-order-controls");
+  const statusSelect = statusForm && statusForm.querySelector('select[name="status"]');
+  const historyNotice = document.getElementById("history-refresh-notice");
   const label = value => value.toLowerCase().replaceAll("_", " ").replace(/\b\w/g, char => char.toUpperCase());
+
+  function updateManualDeliveryFields() {
+    if (statusForm) document.getElementById("manual-delivery-fields").hidden = statusSelect.value !== "DELIVERED";
+  }
 
   function render() {
     const editable = active.includes(state.status);
@@ -43,8 +51,25 @@
     bulk.disabled = busy || !canAllocate || !state.items.some(item => item.remaining > 0 && item.available > 0);
     deliver.disabled = busy || state.reconciliation_required || state.status !== "READY_FOR_DELIVERY" || state.ordered === 0 || state.remaining !== 0;
     refresh.disabled = busy;
-    fields.disabled = busy || !editable;
     date.disabled = busy || !editable;
+    if (statusForm) {
+      const options = (transitions[state.status] || []).filter(value => value !== "CANCELLED");
+      const previous = statusSelect.value;
+      statusSelect.replaceChildren(...options.map(value => new Option(label(value), value)));
+      if (options.includes(previous)) statusSelect.value = previous;
+      statusForm.hidden = options.length === 0;
+      statusForm.querySelector('[name="expected_status"]').value = state.status;
+      for (const control of statusForm.querySelectorAll("input, select, button")) control.disabled = busy;
+      updateManualDeliveryFields();
+    }
+    if (cancelControls) {
+      cancelControls.hidden = !(transitions[state.status] || []).includes("CANCELLED");
+      cancelControls.querySelector('[name="expected_status"]').value = state.status;
+      for (const control of cancelControls.querySelectorAll("input, textarea, button")) control.disabled = busy;
+    }
+    if ("actual_delivery_date" in state) {
+      document.getElementById("order-actual-delivery").textContent = state.actual_delivery_date || "Not recorded";
+    }
     loading.hidden = !busy;
     root.setAttribute("aria-busy", String(busy));
   }
@@ -60,6 +85,7 @@
       if (!contentType.includes("application/json")) throw new Error(`Request failed (${response.status}). Refresh and try again.`);
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || `Request failed (${response.status}).`);
+      if (result.status !== state.status) historyNotice.hidden = false;
       state = result;
     } catch (problem) {
       error.textContent = problem instanceof Error ? problem.message : "The request failed. Refresh and try again.";
@@ -85,6 +111,13 @@
         body.set("delta", button.dataset.action === "allocate" ? "1" : "-1");
         body.set("expected_quantity", String(item.allocated));
         requestState(card.dataset.allocationUrl, body);
+      });
+    }
+    if (statusForm) {
+      statusSelect.addEventListener("change", updateManualDeliveryFields);
+      statusForm.addEventListener("submit", event => {
+        if (statusSelect.value === "DELIVERED" &&
+            !window.confirm("Mark this order as delivered and deduct the allocated stock?")) event.preventDefault();
       });
     }
   }

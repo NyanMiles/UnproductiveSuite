@@ -43,8 +43,7 @@
             {% for order in orders if order.status == state %}
               <article class="kanban-card">
                 <label><input type="checkbox" name="order_id" value="{{ order.id }}"> Select</label>
-                <h3><a href="{{ url_for('fulfillment.order', order_id=order.id) }}">ORD-{{ '%08d'|format(order.id) }}</a></h3>
-                <a href="{{ url_for('admin.order', order_id=order.id) }}">Order details</a>
+                <h3><a href="{{ url_for('admin.order', order_id=order.id) }}">ORD-{{ '%08d'|format(order.id) }}</a></h3>
                 <p>{{ order.customer_name or order.account_name }} · {{ order.priority }}</p>
                 <p>{{ order.source }} · {{ order.outstanding }} units outstanding</p>
                 <p>Estimated: {{ order.estimated_delivery_date or '—' }}<br>Scheduled: {{ order.scheduled_delivery_date or '—' }}</p>
@@ -59,8 +58,7 @@
         {% for order in orders %}
           <div class="admin-item">
             <label><input type="checkbox" name="order_id" value="{{ order.id }}"> Select</label>
-            <div><h2><a href="{{ url_for('fulfillment.order', order_id=order.id) }}">ORD-{{ '%08d'|format(order.id) }}</a></h2>
-              <a href="{{ url_for('admin.order', order_id=order.id) }}">Order details</a>
+            <div><h2><a href="{{ url_for('admin.order', order_id=order.id) }}">ORD-{{ '%08d'|format(order.id) }}</a></h2>
               <p>{{ order.customer_name or order.account_name }} · {{ order.source }} · {{ order.priority }} · {{ order.status | replace('_', ' ') }}</p>
               <p>Created {{ order.created_at }} UTC · Estimated {{ order.estimated_delivery_date or '—' }} · Scheduled {{ order.scheduled_delivery_date or '—' }} · {{ order.outstanding }} units outstanding</p>
             </div>

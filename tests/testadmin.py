@@ -564,10 +564,13 @@ class AdminTests(unittest.TestCase):
         self.post("/catalog/admin/orders/new", **data)
         self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
         self.post("/catalog/admin/stock/8/adjust", action="ADD", quantity="1", note="Opening")
-        page = self.client.get("/catalog/admin/fulfillment/1")
+        legacy = self.client.get("/catalog/admin/fulfillment/1")
+        self.assertEqual((legacy.status_code, legacy.location), (302, "/catalog/admin/orders/1"))
+        page = self.client.get("/catalog/admin/orders/1")
         self.assertEqual(page.status_code, 200)
         for text in (b"Pat", b"+525512345678", b"Fulfillment progress", b"Allocate All Available Stock",
-                     b"Mark as Delivered", b"Additional production is required"):
+                     b"Mark as Delivered", b"Additional production is required", b"Payment", b"Order history",
+                     b"Internal notes", b"12.50"):
             self.assertIn(text, page.data)
         response = self.post("/catalog/admin/fulfillment/1/allocate-all")
         self.assertEqual(response.status_code, 200)
@@ -598,7 +601,7 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT * FROM shop_order_allocations"), [])
         self.assertEqual(self.post(item_url, delta="-1", expected_quantity="0").status_code, 409)
         self.assertEqual(self.post("/catalog/admin/fulfillment/1/allocate-all").status_code, 409)
-        self.assertEqual(self.client.get("/catalog/admin/fulfillment/1").status_code, 200)
+        self.assertEqual(self.client.get("/catalog/admin/orders/1").status_code, 200)
 
     def test_fulfillment_competing_orders_and_permissions(self):
         self.create(qty="1")
@@ -640,7 +643,7 @@ class AdminTests(unittest.TestCase):
         state = self.client.get("/catalog/admin/fulfillment/1/state").get_json()
         self.assertTrue(state["historical_incomplete"])
         self.assertEqual(state["allocated"], 0)
-        self.assertIn(b"Delivery history is incomplete", self.client.get("/catalog/admin/fulfillment/1").data)
+        self.assertIn(b"Delivery history is incomplete", self.client.get("/catalog/admin/orders/1").data)
 
     def test_bulk_allocation_rolls_back_on_ledger_failure_and_detects_inconsistent_stock(self):
         data = self.form()
@@ -663,7 +666,7 @@ class AdminTests(unittest.TestCase):
         self.assertTrue(state["reconciliation_required"])
         self.assertEqual(self.post("/catalog/admin/fulfillment/1/items/8/allocation",
                                    delta="1", expected_quantity="0").status_code, 409)
-        self.assertIn(b"needs reconciliation", self.client.get("/catalog/admin/fulfillment/1").data)
+        self.assertIn(b"needs reconciliation", self.client.get("/catalog/admin/orders/1").data)
 
     def test_fulfillment_details_and_cancelled_order_are_read_only(self):
         self.create(qty="1")
@@ -671,7 +674,7 @@ class AdminTests(unittest.TestCase):
                   estimated_delivery_date="2027-03-01", note="Call before delivery")
         self.assertEqual(self.rows("SELECT priority, estimated_delivery_date FROM shop_orders"),
                          [("URGENT", "2027-03-01")])
-        self.assertIn(b"Call before delivery", self.client.get("/catalog/admin/fulfillment/1").data)
+        self.assertIn(b"Call before delivery", self.client.get("/catalog/admin/orders/1").data)
         self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW",
                   status="CANCELLED", reason="Customer request")
         self.assertEqual(self.post("/catalog/admin/fulfillment/1/allocate-all").status_code, 409)

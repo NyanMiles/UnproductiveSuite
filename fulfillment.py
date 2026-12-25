@@ -1,5 +1,5 @@
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 
 from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, url_for
 
@@ -123,7 +123,7 @@ def index():
 
 def locked_order(cursor, order_id):
     cursor.execute(
-        "SELECT id, status, payment_status, scheduled_delivery_date "
+        "SELECT id, status, payment_status, scheduled_delivery_date, actual_delivery_date "
         "FROM shop_orders WHERE id=%s FOR UPDATE", (order_id,),
     )
     order = cursor.fetchone()
@@ -186,23 +186,7 @@ def fulfillment_state(cursor, order_id, status, lock_products=False):
 @fulfillment_bp.get("/<int:order_id>")
 @admin_required
 def order(order_id):
-    with database() as db:
-        db.cursor.execute(
-            "SELECT o.*, c.name AS account_name, c.phone AS account_phone "
-            "FROM shop_orders o JOIN shop_customers c ON c.id=o.customer_id WHERE o.id=%s", (order_id,),
-        )
-        row = db.cursor.fetchone()
-        if not row:
-            abort(404)
-        state, _ = fulfillment_state(db.cursor, order_id, row["status"])
-        db.cursor.execute(
-            "SELECT note, created_at FROM shop_order_internal_notes WHERE order_id=%s ORDER BY id DESC", (order_id,),
-        )
-        notes = db.cursor.fetchall()
-    return render_template(
-        "fulfillment_order.html", order=row, state=state, notes=notes, priorities=PRIORITIES,
-        active_states=ACTIVE_STATES, today=datetime.now(timezone.utc).date().isoformat(),
-    )
+    return redirect(url_for("admin.order", order_id=order_id))
 
 
 @fulfillment_bp.get("/<int:order_id>/state")
@@ -211,6 +195,7 @@ def order_state(order_id):
     with database() as db:
         row = locked_order(db.cursor, order_id)
         state, _ = fulfillment_state(db.cursor, order_id, row["status"])
+        state["actual_delivery_date"] = str(row["actual_delivery_date"]) if row["actual_delivery_date"] else None
     return jsonify(state)
 
 
@@ -242,7 +227,7 @@ def save_details(order_id):
         flash(str(exc), "error")
     else:
         flash("Fulfillment details saved.", "success")
-    return redirect(url_for("fulfillment.order", order_id=order_id))
+    return redirect(url_for("admin.order", order_id=order_id))
 
 
 def update_allocations(order_id, product_id=None):
@@ -314,6 +299,7 @@ def deliver(order_id):
             row = locked_order(db.cursor, order_id)
             if row["status"] == "DELIVERED":
                 state, _ = fulfillment_state(db.cursor, order_id, row["status"])
+                state["actual_delivery_date"] = str(row["actual_delivery_date"]) if row["actual_delivery_date"] else None
                 return jsonify(state)
             if row["status"] != "READY_FOR_DELIVERY":
                 raise ValueError("The order must be fully allocated before delivery.")
@@ -325,6 +311,7 @@ def deliver(order_id):
                               (actual, order_id))
             record_status(db.cursor, order_id, row["status"], "DELIVERED", "ADMIN")
             state, _ = fulfillment_state(db.cursor, order_id, "DELIVERED")
+            state["actual_delivery_date"] = actual.isoformat()
             db.connection.commit()
     except ValueError as exc:
         return jsonify(error=str(exc)), 409
