@@ -249,6 +249,53 @@ def release_order(cursor, order_id):
     cursor.execute("DELETE FROM shop_order_allocations WHERE order_id=%s", (order_id,))
 
 
+def order_lot_allocations(cursor, order_id, product_id):
+    cursor.execute(
+        "SELECT a.lot_id, a.quantity FROM shop_order_allocations a "
+        "JOIN shop_stock_lots l ON l.id=a.lot_id WHERE a.order_id=%s AND l.product_id=%s "
+        "ORDER BY a.lot_id FOR UPDATE",
+        (order_id, product_id),
+    )
+    return {row["lot_id"]: row["quantity"] for row in cursor.fetchall()}
+
+
+def change_allocation(cursor, order_id, product_id, delta, lots, allocations):
+    if any(lot["reserved"] > lot["quantity"] for lot in lots):
+        raise ValueError("Inventory or allocation data needs reconciliation.")
+    if delta > 0:
+        if sum(lot["quantity"] - lot["reserved"] for lot in lots) < delta:
+            raise ValueError("Insufficient available stock.")
+        remaining = delta
+        for lot in lots:
+            amount = min(remaining, lot["quantity"] - lot["reserved"])
+            if amount:
+                cursor.execute(
+                    "INSERT INTO shop_order_allocations (order_id, lot_id, quantity) VALUES (%s,%s,%s) "
+                    "ON DUPLICATE KEY UPDATE quantity=quantity+VALUES(quantity)", (order_id, lot["id"], amount),
+                )
+                event(cursor, product_id, lot["id"], "ALLOCATE", 0, order_id, note=f"Allocated {amount} units")
+                remaining -= amount
+            if not remaining:
+                break
+    elif delta < 0:
+        if sum(allocations.values()) < -delta:
+            raise ValueError("Cannot release more units than are allocated.")
+        remaining = -delta
+        for lot_id in sorted(allocations, reverse=True):
+            quantity = allocations[lot_id]
+            amount = min(remaining, quantity)
+            if amount == quantity:
+                cursor.execute("DELETE FROM shop_order_allocations WHERE order_id=%s AND lot_id=%s",
+                               (order_id, lot_id))
+            else:
+                cursor.execute("UPDATE shop_order_allocations SET quantity=quantity-%s WHERE order_id=%s AND lot_id=%s",
+                               (amount, order_id, lot_id))
+            event(cursor, product_id, lot_id, "RELEASE", 0, order_id, note=f"Released {amount} allocated units")
+            remaining -= amount
+            if not remaining:
+                break
+
+
 def allocate_order(cursor, order_id):
     cursor.execute("SELECT product_id, quantity FROM shop_order_items WHERE order_id=%s ORDER BY product_id", (order_id,))
     items = list(cursor.fetchall())
@@ -258,27 +305,12 @@ def allocate_order(cursor, order_id):
         lock_product(cursor, item["product_id"])
     for item in items:
         lots = lot_rows(cursor, item["product_id"])
-        cursor.execute(
-            "SELECT a.quantity FROM shop_order_allocations a "
-            "JOIN shop_stock_lots l ON l.id=a.lot_id WHERE a.order_id=%s AND l.product_id=%s FOR UPDATE",
-            (order_id, item["product_id"]),
-        )
-        current = sum(row["quantity"] for row in cursor.fetchall())
+        allocations = order_lot_allocations(cursor, order_id, item["product_id"])
+        current = sum(allocations.values())
         remaining = item["quantity"] - current
         if remaining < 0 or sum(lot["quantity"] - lot["reserved"] for lot in lots) < remaining:
             raise ValueError("Insufficient available stock to allocate the complete order.")
-        for lot in lots:
-            amount = min(remaining, lot["quantity"] - lot["reserved"])
-            if amount:
-                cursor.execute(
-                    "INSERT INTO shop_order_allocations (order_id, lot_id, quantity) VALUES (%s,%s,%s) "
-                    "ON DUPLICATE KEY UPDATE quantity=quantity+VALUES(quantity)", (order_id, lot["id"], amount),
-                )
-                event(cursor, item["product_id"], lot["id"], "ALLOCATE", 0, order_id,
-                      note=f"Allocated {amount} units")
-                remaining -= amount
-            if not remaining:
-                break
+        change_allocation(cursor, order_id, item["product_id"], remaining, lots, allocations)
 
 
 def consume_allocated(cursor, order_id):
@@ -286,6 +318,9 @@ def consume_allocated(cursor, order_id):
     items = list(cursor.fetchall())
     for item in items:
         lock_product(cursor, item["product_id"])
+    for item in items:
+        if any(lot["reserved"] > lot["quantity"] for lot in lot_rows(cursor, item["product_id"])):
+            raise ValueError("Inventory or allocation data needs reconciliation.")
     cursor.execute(
         "SELECT r.lot_id, r.quantity, l.product_id "
         "FROM shop_order_allocations r JOIN shop_stock_lots l ON l.id=r.lot_id "

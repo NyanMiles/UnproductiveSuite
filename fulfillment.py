@@ -1,11 +1,12 @@
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
-from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
+from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, url_for
 
 from admin import SOURCES, parse_date
 from cart import record_status
 from catalog import admin_required, check_csrf, database
+from inventory import change_allocation, consume_allocated, lock_product, lot_rows, order_lot_allocations, parse_quantity
 
 
 fulfillment_bp = Blueprint("fulfillment", __name__, url_prefix="/catalog/admin/fulfillment")
@@ -13,6 +14,7 @@ STATES = ("PENDING_REVIEW", "IN_FULFILLMENT", "READY_FOR_DELIVERY", "DELIVERED",
 PRIORITIES = ("LOW", "NORMAL", "HIGH", "URGENT")
 PAYMENTS = ("UNPAID", "PARTIALLY_PAID", "PAID", "REFUNDED")
 METHODS = ("PICKUP", "PERSONAL_DELIVERY", "OTHER")
+ACTIVE_STATES = ("PENDING_REVIEW", "IN_FULFILLMENT", "READY_FOR_DELIVERY")
 SORTS = {
     "order": "o.id", "customer": "c.name", "source": "o.source",
     "status": "o.status", "created": "o.created_at",
@@ -128,6 +130,205 @@ def locked_order(cursor, order_id):
     if not order:
         abort(404)
     return order
+
+
+def fulfillment_state(cursor, order_id, status, lock_products=False):
+    cursor.execute(
+        "SELECT i.product_id, i.name, i.quantity, p.sku, p.image_url "
+        "FROM shop_order_items i LEFT JOIN catalog_products p ON p.id=i.product_id "
+        "WHERE i.order_id=%s ORDER BY i.product_id", (order_id,),
+    )
+    items = list(cursor.fetchall())
+    if lock_products:
+        for item in items:
+            lock_product(cursor, item["product_id"])
+    delivered = {}
+    if status == "DELIVERED":
+        cursor.execute(
+            "SELECT product_id, -SUM(quantity) AS quantity FROM shop_stock_events "
+            "WHERE order_id=%s AND action='CONSUME' GROUP BY product_id", (order_id,),
+        )
+        delivered = {row["product_id"]: int(row["quantity"]) for row in cursor.fetchall()}
+    details = {}
+    result = []
+    reconciliation_required = False
+    for item in items:
+        product_id = item["product_id"]
+        lots = lot_rows(cursor, product_id)
+        allocations = order_lot_allocations(cursor, order_id, product_id)
+        allocated = delivered.get(product_id, 0) if status == "DELIVERED" else sum(allocations.values())
+        ordered = item["quantity"]
+        available = sum(lot["quantity"] - lot["reserved"] for lot in lots)
+        if status in ACTIVE_STATES and (
+            allocated > ordered or any(lot["reserved"] > lot["quantity"] for lot in lots)
+        ):
+            reconciliation_required = True
+        details[product_id] = (lots, allocations)
+        result.append({
+            "product_id": product_id, "name": item["name"], "sku": item["sku"], "image_url": item["image_url"],
+            "ordered": ordered, "allocated": allocated, "available": available,
+            "remaining": max(0, ordered - allocated),
+            "progress": round(allocated * 100 / ordered, 1) if ordered else 0,
+        })
+    ordered = sum(item["ordered"] for item in result)
+    allocated = sum(item["allocated"] for item in result)
+    return {
+        "status": status, "items": result, "ordered": ordered, "allocated": allocated,
+        "remaining": sum(item["remaining"] for item in result),
+        "progress": round(allocated * 100 / ordered, 1) if ordered else 0,
+        "historical_incomplete": status == "DELIVERED" and any(
+            item["allocated"] != item["ordered"] for item in result
+        ),
+        "reconciliation_required": reconciliation_required,
+    }, details
+
+
+@fulfillment_bp.get("/<int:order_id>")
+@admin_required
+def order(order_id):
+    with database() as db:
+        db.cursor.execute(
+            "SELECT o.*, c.name AS account_name, c.phone AS account_phone "
+            "FROM shop_orders o JOIN shop_customers c ON c.id=o.customer_id WHERE o.id=%s", (order_id,),
+        )
+        row = db.cursor.fetchone()
+        if not row:
+            abort(404)
+        state, _ = fulfillment_state(db.cursor, order_id, row["status"])
+        db.cursor.execute(
+            "SELECT note, created_at FROM shop_order_internal_notes WHERE order_id=%s ORDER BY id DESC", (order_id,),
+        )
+        notes = db.cursor.fetchall()
+    return render_template(
+        "fulfillment_order.html", order=row, state=state, notes=notes, priorities=PRIORITIES,
+        active_states=ACTIVE_STATES, today=datetime.now(timezone.utc).date().isoformat(),
+    )
+
+
+@fulfillment_bp.get("/<int:order_id>/state")
+@admin_required
+def order_state(order_id):
+    with database() as db:
+        row = locked_order(db.cursor, order_id)
+        state, _ = fulfillment_state(db.cursor, order_id, row["status"])
+    return jsonify(state)
+
+
+@fulfillment_bp.post("/<int:order_id>/details")
+@admin_required
+def save_details(order_id):
+    check_csrf()
+    try:
+        estimated = parse_date(request.form.get("estimated_delivery_date", "").strip())
+        priority = request.form.get("priority", "")
+        note = request.form.get("note", "").strip()
+        if priority not in PRIORITIES or len(note.encode("utf-8")) > 65535:
+            raise ValueError("Choose a valid priority and a note of at most 65535 bytes.")
+        with database() as db:
+            row = locked_order(db.cursor, order_id)
+            if row["status"] not in ACTIVE_STATES:
+                raise ValueError("Only active orders can be edited here.")
+            db.cursor.execute(
+                "UPDATE shop_orders SET estimated_delivery_date=%s, priority=%s WHERE id=%s",
+                (estimated, priority, order_id),
+            )
+            if note:
+                db.cursor.execute(
+                    "INSERT INTO shop_order_internal_notes (order_id, note, created_at) "
+                    "VALUES (%s, %s, UTC_TIMESTAMP())", (order_id, note),
+                )
+            db.connection.commit()
+    except ValueError as exc:
+        flash(str(exc), "error")
+    else:
+        flash("Fulfillment details saved.", "success")
+    return redirect(url_for("fulfillment.order", order_id=order_id))
+
+
+def update_allocations(order_id, product_id=None):
+    check_csrf()
+    delta = None
+    expected = None
+    if product_id is not None:
+        try:
+            if request.form.get("delta") not in ("1", "-1"):
+                raise ValueError("Choose one unit to allocate or release.")
+            delta = int(request.form["delta"])
+            expected = parse_quantity(request.form.get("expected_quantity", ""))
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+    try:
+        with database() as db:
+            row = locked_order(db.cursor, order_id)
+            if row["status"] not in ACTIVE_STATES:
+                raise ValueError("Fulfillment is read-only for this order.")
+            state, details = fulfillment_state(db.cursor, order_id, row["status"], lock_products=True)
+            if not state["items"]:
+                raise ValueError("An order must contain items before it can be fulfilled.")
+            if state["reconciliation_required"]:
+                raise ValueError("Inventory or allocation data needs reconciliation.")
+            selected = [item for item in state["items"] if product_id is None or item["product_id"] == product_id]
+            if not selected:
+                abort(404)
+            for item in selected:
+                lots, allocations = details[item["product_id"]]
+                if delta is not None:
+                    if item["allocated"] != expected:
+                        raise ValueError("The allocation changed. Refresh and try again.")
+                    if delta > 0 and item["allocated"] >= item["ordered"]:
+                        raise ValueError("The item is already fully allocated.")
+                    amount = delta
+                else:
+                    amount = min(item["remaining"], item["available"])
+                change_allocation(db.cursor, order_id, item["product_id"], amount, lots, allocations)
+            state, _ = fulfillment_state(db.cursor, order_id, row["status"])
+            target = "READY_FOR_DELIVERY" if state["remaining"] == 0 else "IN_FULFILLMENT"
+            if target != row["status"]:
+                db.cursor.execute("UPDATE shop_orders SET status=%s WHERE id=%s", (target, order_id))
+                record_status(db.cursor, order_id, row["status"], target, "ADMIN")
+                state["status"] = target
+            db.connection.commit()
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 409
+    return jsonify(state)
+
+
+@fulfillment_bp.post("/<int:order_id>/items/<int:product_id>/allocation")
+@admin_required
+def update_allocation(order_id, product_id):
+    return update_allocations(order_id, product_id)
+
+
+@fulfillment_bp.post("/<int:order_id>/allocate-all")
+@admin_required
+def allocate_all(order_id):
+    return update_allocations(order_id)
+
+
+@fulfillment_bp.post("/<int:order_id>/deliver")
+@admin_required
+def deliver(order_id):
+    check_csrf()
+    try:
+        with database() as db:
+            row = locked_order(db.cursor, order_id)
+            if row["status"] == "DELIVERED":
+                state, _ = fulfillment_state(db.cursor, order_id, row["status"])
+                return jsonify(state)
+            if row["status"] != "READY_FOR_DELIVERY":
+                raise ValueError("The order must be fully allocated before delivery.")
+            actual = parse_date(request.form.get("actual_delivery_date", "").strip())
+            if not actual:
+                raise ValueError("Enter the actual delivery date.")
+            consume_allocated(db.cursor, order_id)
+            db.cursor.execute("UPDATE shop_orders SET status='DELIVERED', actual_delivery_date=%s WHERE id=%s",
+                              (actual, order_id))
+            record_status(db.cursor, order_id, row["status"], "DELIVERED", "ADMIN")
+            state, _ = fulfillment_state(db.cursor, order_id, "DELIVERED")
+            db.connection.commit()
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 409
+    return jsonify(state)
 
 
 @fulfillment_bp.post("/<int:order_id>/status")

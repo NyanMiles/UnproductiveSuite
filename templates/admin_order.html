@@ -6,6 +6,7 @@
   <p class="eyebrow">ORDER MANAGEMENT</p>
   <h1>ORD-{{ '%08d'|format(order.id) }}<span class="accent">.</span></h1>
   <p><strong>Order status:</strong> {{ order.status | replace('_', ' ') | title }} · <strong>Payment:</strong> {{ order.payment_status | replace('_', ' ') }} · <strong>Source:</strong> {{ order.source }} · {{ order.created_at }} UTC</p>
+  {% if order.status != 'DRAFT' %}<p><a class="button" href="{{ url_for('fulfillment.order', order_id=order.id) }}">Manage fulfillment →</a></p>{% endif %}
   {% set next_states = transitions | reject('equalto', 'CANCELLED') | list %}
   {% if next_states %}
     <form method="post" action="{{ url_for('admin.change_status', order_id=order.id) }}" class="editor-form narrow-form">
@@ -39,7 +40,7 @@
           {% if order.status in ('PENDING_REVIEW', 'IN_FULFILLMENT', 'READY_FOR_DELIVERY') %}
             <p>Allocated: {{ item.allocated }} / {{ item.quantity }} · Available: {{ item.available_stock }}</p>
             {% if order.status == 'READY_FOR_DELIVERY' and item.allocated != item.quantity %}
-              <p>Legacy order requires reconciliation. Move it back to fulfillment, then mark it ready to allocate stock.</p>
+              <p>Legacy order requires reconciliation. Use Manage fulfillment to allocate the remaining stock.</p>
             {% endif %}
           {% endif %}
         </div>

@@ -558,6 +558,127 @@ class AdminTests(unittest.TestCase):
         ), [("ORDER", "READY_FOR_DELIVERY", "DELIVERED"),
             ("ORDER", "IN_FULFILLMENT", "READY_FOR_DELIVERY")])
 
+    def test_interactive_fulfillment_partial_bulk_release_and_delivery(self):
+        data = self.form()
+        data.update(customer_id="1", qty_7="2", qty_8="1", action="PENDING_REVIEW")
+        self.post("/catalog/admin/orders/new", **data)
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
+        self.post("/catalog/admin/stock/8/adjust", action="ADD", quantity="1", note="Opening")
+        page = self.client.get("/catalog/admin/fulfillment/1")
+        self.assertEqual(page.status_code, 200)
+        for text in (b"Pat", b"+525512345678", b"Fulfillment progress", b"Allocate All Available Stock",
+                     b"Mark as Delivered", b"Additional production is required"):
+            self.assertIn(text, page.data)
+        response = self.post("/catalog/admin/fulfillment/1/allocate-all")
+        self.assertEqual(response.status_code, 200)
+        state = response.get_json()
+        self.assertEqual((state["status"], state["ordered"], state["allocated"], state["remaining"]),
+                         ("IN_FULFILLMENT", 3, 2, 1))
+        item_url = "/catalog/admin/fulfillment/1/items/7/allocation"
+        self.assertEqual(self.post(item_url, delta="1", expected_quantity="0").status_code, 409)
+        self.assertEqual(self.post(item_url, delta="1", expected_quantity="1").status_code, 409)
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Produced")
+        response = self.post(item_url, delta="1", expected_quantity="1")
+        self.assertEqual((response.status_code, response.get_json()["status"]), (200, "READY_FOR_DELIVERY"))
+        self.assertEqual(response.get_json()["progress"], 100)
+        response = self.post(item_url, delta="-1", expected_quantity="2")
+        self.assertEqual((response.status_code, response.get_json()["status"]), (200, "IN_FULFILLMENT"))
+        self.assertEqual(response.get_json()["items"][0]["available"], 1)
+        self.assertEqual(self.post("/catalog/admin/fulfillment/1/deliver",
+                                   actual_delivery_date="2027-01-01").status_code, 409)
+        self.post(item_url, delta="1", expected_quantity="1")
+        self.assertEqual(self.post("/catalog/admin/fulfillment/1/deliver").status_code, 409)
+        delivered = self.post("/catalog/admin/fulfillment/1/deliver", actual_delivery_date="2027-01-01")
+        self.assertEqual((delivered.status_code, delivered.get_json()["status"],
+                          delivered.get_json()["allocated"]), (200, "DELIVERED", 3))
+        self.assertFalse(delivered.get_json()["historical_incomplete"])
+        self.assertEqual(self.post("/catalog/admin/fulfillment/1/deliver").status_code, 200)
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots ORDER BY id"), [(0,), (0,), (0,)])
+        self.assertEqual(self.rows("SELECT SUM(quantity) FROM shop_stock_events WHERE action='CONSUME'"), [(-3,)])
+        self.assertEqual(self.rows("SELECT * FROM shop_order_allocations"), [])
+        self.assertEqual(self.post(item_url, delta="-1", expected_quantity="0").status_code, 409)
+        self.assertEqual(self.post("/catalog/admin/fulfillment/1/allocate-all").status_code, 409)
+        self.assertEqual(self.client.get("/catalog/admin/fulfillment/1").status_code, 200)
+
+    def test_fulfillment_competing_orders_and_permissions(self):
+        self.create(qty="1")
+        self.create(qty="1")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
+
+        def allocate(order_id):
+            return self.post(f"/catalog/admin/fulfillment/{order_id}/items/7/allocation",
+                             client=self.make_client(), delta="1", expected_quantity="0").status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(allocate, (1, 2)))
+        self.assertEqual(sorted(results), [200, 409])
+        self.assertEqual(self.rows("SELECT SUM(quantity) FROM shop_order_allocations"), [(1,)])
+        customer = self.make_client(is_admin=False)
+        self.assertEqual(customer.get("/catalog/admin/fulfillment/1").status_code, 302)
+        self.assertEqual(customer.post("/catalog/admin/fulfillment/1/allocate-all").status_code, 302)
+        for path in ("/catalog/admin/fulfillment/1/items/7/allocation", "/catalog/admin/fulfillment/1/allocate-all",
+                     "/catalog/admin/fulfillment/1/deliver", "/catalog/admin/fulfillment/1/details"):
+            self.assertEqual(self.client.post(path).status_code, 400)
+        self.assertEqual(self.post("/catalog/admin/fulfillment/1/items/999/allocation",
+                                   delta="1", expected_quantity="0").status_code, 404)
+
+    def test_fulfillment_delivery_failure_rolls_back_and_history_is_honest(self):
+        self.create(qty="1")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
+        self.post("/catalog/admin/fulfillment/1/allocate-all")
+        self.execute("""
+            CREATE TRIGGER fail_delivery BEFORE INSERT ON shop_stock_events
+            WHEN NEW.action='CONSUME' BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/fulfillment/1/deliver", actual_delivery_date="2027-01-01")
+        self.assertEqual(self.rows("SELECT status, actual_delivery_date FROM shop_orders"), [("READY_FOR_DELIVERY", None)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(1,)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_order_allocations"), [(1,)])
+        self.execute("DELETE FROM shop_order_allocations")
+        self.execute("UPDATE shop_orders SET status='DELIVERED'")
+        state = self.client.get("/catalog/admin/fulfillment/1/state").get_json()
+        self.assertTrue(state["historical_incomplete"])
+        self.assertEqual(state["allocated"], 0)
+        self.assertIn(b"Delivery history is incomplete", self.client.get("/catalog/admin/fulfillment/1").data)
+
+    def test_bulk_allocation_rolls_back_on_ledger_failure_and_detects_inconsistent_stock(self):
+        data = self.form()
+        data.update(customer_id="1", qty_7="1", qty_8="1", action="PENDING_REVIEW")
+        self.post("/catalog/admin/orders/new", **data)
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
+        self.post("/catalog/admin/stock/8/adjust", action="ADD", quantity="1", note="Opening")
+        self.execute("""
+            CREATE TRIGGER fail_second_allocation BEFORE INSERT ON shop_stock_events
+            WHEN NEW.action='ALLOCATE' AND NEW.product_id=8
+            BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/fulfillment/1/allocate-all")
+        self.assertEqual(self.rows("SELECT * FROM shop_order_allocations"), [])
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("PENDING_REVIEW",)])
+        self.execute("DROP TRIGGER fail_second_allocation")
+        self.execute("INSERT INTO shop_order_allocations VALUES (1, 1, 2)")
+        state = self.client.get("/catalog/admin/fulfillment/1/state").get_json()
+        self.assertTrue(state["reconciliation_required"])
+        self.assertEqual(self.post("/catalog/admin/fulfillment/1/items/8/allocation",
+                                   delta="1", expected_quantity="0").status_code, 409)
+        self.assertIn(b"needs reconciliation", self.client.get("/catalog/admin/fulfillment/1").data)
+
+    def test_fulfillment_details_and_cancelled_order_are_read_only(self):
+        self.create(qty="1")
+        self.post("/catalog/admin/fulfillment/1/details", priority="URGENT",
+                  estimated_delivery_date="2027-03-01", note="Call before delivery")
+        self.assertEqual(self.rows("SELECT priority, estimated_delivery_date FROM shop_orders"),
+                         [("URGENT", "2027-03-01")])
+        self.assertIn(b"Call before delivery", self.client.get("/catalog/admin/fulfillment/1").data)
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW",
+                  status="CANCELLED", reason="Customer request")
+        self.assertEqual(self.post("/catalog/admin/fulfillment/1/allocate-all").status_code, 409)
+        self.assertEqual(self.post("/catalog/admin/fulfillment/1/deliver", actual_delivery_date="2027-01-01").status_code, 409)
+        self.post("/catalog/admin/fulfillment/1/details", priority="LOW", estimated_delivery_date="")
+        self.assertEqual(self.rows("SELECT priority FROM shop_orders"), [("URGENT",)])
+
     def test_completion_and_payment_history_failures_roll_back(self):
         self.create()
         self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="2", note="Opening")

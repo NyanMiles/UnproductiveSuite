@@ -1,0 +1,90 @@
+{% extends "catalog_base.html" %}
+{% block title %}Fulfillment ORD-{{ '%08d'|format(order.id) }}{% endblock %}
+{% block content %}
+<section class="admin-page fulfillment-detail" id="fulfillment"
+  data-bulk-url="{{ url_for('fulfillment.allocate_all', order_id=order.id) }}"
+  data-deliver-url="{{ url_for('fulfillment.deliver', order_id=order.id) }}"
+  data-state-url="{{ url_for('fulfillment.order_state', order_id=order.id) }}">
+  <a class="back-link" href="{{ url_for('fulfillment.index') }}">← Order workflow</a>
+  <p class="eyebrow">ORDER FULFILLMENT</p>
+  <div class="fulfillment-heading">
+    <div>
+      <h1>ORD-{{ '%08d'|format(order.id) }}<span class="accent">.</span></h1>
+      <p>{{ order.customer_name or order.account_name }} · {{ order.customer_phone or order.account_phone or 'No phone recorded' }}</p>
+      <p>Order status: <strong id="fulfillment-status">{{ state.status | replace('_', ' ') | title }}</strong></p>
+    </div>
+    <a href="{{ url_for('admin.order', order_id=order.id) }}">Order details →</a>
+  </div>
+
+  <form method="post" action="{{ url_for('fulfillment.save_details', order_id=order.id) }}" class="fulfillment-details-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" id="fulfillment-csrf">
+    <fieldset id="fulfillment-details-fields" {% if order.status not in active_states %}disabled{% endif %}>
+      <label>Expected delivery date
+        <input type="date" name="estimated_delivery_date" min="1000-01-01" value="{{ order.estimated_delivery_date or '' }}">
+      </label>
+      <label>Priority
+        <select name="priority">{% for value in priorities %}<option value="{{ value }}" {% if value == order.priority %}selected{% endif %}>{{ value | title }}</option>{% endfor %}</select>
+      </label>
+      <label class="fulfillment-note">Add internal note
+        <textarea name="note" rows="2" maxlength="65535"></textarea>
+      </label>
+      <button class="button" type="submit">Save details</button>
+    </fieldset>
+  </form>
+  <details class="fulfillment-notes">
+    <summary>Internal notes ({{ notes | length }})</summary>
+    {% for note in notes %}<p>{{ note.note }}<br><small>{{ note.created_at }} UTC · Admin</small></p>{% else %}<p>No internal notes yet.</p>{% endfor %}
+  </details>
+
+  <div class="fulfillment-summary">
+    <div class="fulfillment-summary-heading"><h2>Fulfillment progress</h2><strong id="fulfillment-progress-text">{{ state.progress }}%</strong></div>
+    <progress id="fulfillment-progress" max="100" value="{{ state.progress }}" aria-label="Overall fulfillment progress">{{ state.progress }}%</progress>
+    <div class="fulfillment-metrics">
+      <span><strong id="total-ordered">{{ state.ordered }}</strong> Ordered</span>
+      <span><strong id="total-allocated">{{ state.allocated }}</strong> Allocated</span>
+      <span><strong id="total-remaining">{{ state.remaining }}</strong> Remaining</span>
+    </div>
+  </div>
+  <p class="cart-warning" id="historical-warning" {% if not state.historical_incomplete %}hidden{% endif %}>Delivery history is incomplete; displayed quantities reflect recorded stock movements only.</p>
+  <p class="cart-warning" id="reconciliation-warning" {% if not state.reconciliation_required %}hidden{% endif %}>Inventory or allocation data needs reconciliation before fulfillment can continue.</p>
+  <p class="cart-warning" id="fulfillment-error" role="alert" hidden></p>
+  <p id="fulfillment-loading" role="status" hidden>Updating fulfillment…</p>
+  <noscript><p class="cart-warning">JavaScript is required to manage allocations and delivery.</p></noscript>
+  <div class="fulfillment-actions">
+    <button class="button" type="button" id="allocate-all" disabled>Allocate All Available Stock</button>
+    <button type="button" id="refresh-fulfillment" disabled>Refresh quantities</button>
+  </div>
+
+  <div class="fulfillment-items">
+    {% for item in state["items"] %}
+      <article class="fulfillment-item" data-product-id="{{ item.product_id }}" data-allocation-url="{{ url_for('fulfillment.update_allocation', order_id=order.id, product_id=item.product_id) }}">
+        <div class="fulfillment-item-heading">
+          {% if item.image_url %}<img class="admin-thumbnail" src="{{ item.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
+          <div><h2>{{ item.name }}</h2><p>SKU: {{ item.sku or 'Not assigned' }}</p></div>
+          <strong class="fulfillment-complete" data-field="complete" {% if item.allocated != item.ordered %}hidden{% endif %}>Fully allocated ✓</strong>
+        </div>
+        <div class="fulfillment-item-metrics">
+          <span>Ordered <strong data-field="ordered">{{ item.ordered }}</strong></span>
+          <span>Available <strong data-field="available">{{ item.available }}</strong></span>
+          <span>Remaining <strong data-field="remaining">{{ item.remaining }}</strong></span>
+        </div>
+        <progress data-field="progress" max="100" value="{{ item.progress }}" aria-label="{{ item.name }} fulfillment progress">{{ item.progress }}%</progress>
+        <div class="allocation-control">
+          <span>Allocated</span>
+          <button type="button" data-action="release" aria-label="Release one {{ item.name }}" disabled>−</button>
+          <strong data-field="allocated">{{ item.allocated }} / {{ item.ordered }}</strong>
+          <button type="button" data-action="allocate" aria-label="Allocate one {{ item.name }}" disabled>+</button>
+        </div>
+        <p class="cart-warning" data-field="production" {% if item.remaining <= item.available or order.status not in active_states %}hidden{% endif %}>Additional production is required to fulfill this item.</p>
+      </article>
+    {% else %}<p>No products in this order.</p>{% endfor %}
+  </div>
+  <div class="fulfillment-delivery">
+    <label for="fulfillment-delivery-date">Actual delivery date</label>
+    <input id="fulfillment-delivery-date" type="date" min="1000-01-01" value="{{ today }}" {% if order.status not in active_states %}disabled{% endif %}>
+    <button class="button" id="mark-delivered" type="button" disabled>Mark as Delivered</button>
+  </div>
+  <script id="fulfillment-initial-state" type="application/json">{{ state | tojson }}</script>
+  <script src="{{ url_for('static', filename='fulfillment.js') }}" defer></script>
+</section>
+{% endblock %}
