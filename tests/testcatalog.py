@@ -136,7 +136,8 @@ class CatalogTests(unittest.TestCase):
         with patch("catalog.MySQLDatabase", return_value=db):
             result = app.test_cli_runner().invoke(args=["init-catalog"])
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIn("CREATE TABLE IF NOT EXISTS catalog_products", db.cursor.execute.call_args.args[0])
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS catalog_products" in call.args[0]
+                            for call in db.cursor.execute.call_args_list))
         db.connection.commit.assert_called_once()
         db.close_connection.assert_called_once()
 

@@ -3,7 +3,7 @@
 {% block content %}
 <section class="admin-page">
   <h1>Production backlog<span class="accent">.</span></h1>
-  <p>New and preparing orders only. Reservations cover outstanding units first. Active batches do not reduce the requirement; accepted completed batches enter inventory once.</p>
+  <p>Active order demand excludes allocated units. Active batches do not reduce the requirement; accepted completed batches enter inventory once.</p>
   <p><a href="{{ url_for('production.batches') }}">Production batch history →</a></p>
   <form method="get" class="inventory-form">
     <label>Product <input name="product" value="{{ product_filter }}"></label>
@@ -14,8 +14,8 @@
     <article class="admin-item">
       <div>
         <h2>{{ group.name }}</h2>
-        <p>Ordered: {{ group.demand }} · Prepared: {{ group.prepared }} · Outstanding: {{ group.outstanding }}</p>
-        <p>Available unreserved: {{ group.available }} · Reserved: {{ group.reserved }} · Required for production: <strong>{{ group.required }}</strong></p>
+        <p>Ordered: {{ group.demand }} · Unallocated: {{ group.outstanding }}</p>
+        <p>Available: {{ group.available }} · Allocated: {{ group.allocated }} · Required for production: <strong>{{ group.required }}</strong></p>
         <p>Earliest delivery: {{ group.earliest or 'Not assigned' }}</p>
         <form method="post" action="{{ url_for('production.priority', product_id=group.id) }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -27,7 +27,7 @@
           <input type="hidden" name="product_id" value="{{ group.id }}">
           <h3>Select related orders</h3>
           {% for order in group.orders %}
-            <label><input type="checkbox" name="order_id" value="{{ order.order_id }}"> <a href="{{ url_for('admin.order', order_id=order.order_id) }}">ORD-{{ '%08d'|format(order.order_id) }}</a> · {{ order.customer_name or 'Customer' }} · {{ order.quantity - order.prepared_quantity }} outstanding</label>
+            <label><input type="checkbox" name="order_id" value="{{ order.order_id }}"> <a href="{{ url_for('admin.order', order_id=order.order_id) }}">ORD-{{ '%08d'|format(order.order_id) }}</a> · {{ order.customer_name or 'Customer' }} · {{ order.quantity - order.allocated }} unallocated</label>
           {% endfor %}
           <label>Planned quantity <input name="planned_quantity" type="number" min="1" max="4294967295" value="{{ group.required if group.required else 1 }}" required></label>
           <label>Notes <textarea name="notes"></textarea></label>

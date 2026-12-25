@@ -5,7 +5,7 @@
   <a class="back-link" href="{{ url_for('admin.orders') }}">← All orders</a>
   <p class="eyebrow">ORDER MANAGEMENT</p>
   <h1>ORD-{{ '%08d'|format(order.id) }}<span class="accent">.</span></h1>
-  <p><strong>Order status:</strong> {{ order.status | replace('_', ' ') }} · <strong>Payment:</strong> {{ order.payment_status | replace('_', ' ') }} · <strong>Source:</strong> {{ order.source }} · {{ order.created_at }} UTC</p>
+  <p><strong>Order status:</strong> {{ order.status | replace('_', ' ') | title }} · <strong>Payment:</strong> {{ order.payment_status | replace('_', ' ') }} · <strong>Source:</strong> {{ order.source }} · {{ order.created_at }} UTC</p>
   {% set next_states = transitions | reject('equalto', 'CANCELLED') | list %}
   {% if next_states %}
     <form method="post" action="{{ url_for('admin.change_status', order_id=order.id) }}" class="editor-form narrow-form">
@@ -13,10 +13,10 @@
       <input type="hidden" name="expected_status" value="{{ order.status }}">
       <label for="status">Order status</label>
       <select id="status" name="status">{% for value in next_states %}<option value="{{ value }}">{{ value | replace('_', ' ') | title }}</option>{% endfor %}</select>
-      {% if order.status == 'FULFILLED' %}
+      {% if order.status == 'READY_FOR_DELIVERY' %}
         <label for="actual_delivery_date">Actual delivery date <span class="optional">(required when marking delivered)</span></label>
         <input id="actual_delivery_date" name="actual_delivery_date" type="date" min="1000-01-01">
-        <p class="intro">Marking delivered consumes allocated stock. Unallocated reservations remain adjustable until the order is closed.</p>
+        <p class="intro">Marking delivered consumes the allocated stock.</p>
       {% endif %}
       <button class="button" type="submit">Update order status</button>
     </form>
@@ -35,28 +35,12 @@
           {% if item.image_url %}<img class="admin-thumbnail" src="{{ item.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
           <div><h2>{{ item.name }}</h2><p>{{ item.quantity }} × {{ order.currency }} ${{ item.unit_price }}</p></div>
         </div>
-        <div><span>{{ order.currency }} ${{ item.quantity * item.unit_price }} · Prepared: {{ item.prepared_quantity }} / {{ item.quantity }}</span>
-          {% if order.status in ('NEW', 'PREPARING', 'FULFILLED') %}
-            <form method="post" action="{{ url_for('fulfillment.update_item', order_id=order.id, product_id=item.product_id) }}" class="inventory-form">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <input type="hidden" name="expected_quantity" value="{{ item.prepared_quantity }}">
-              <label for="prepared-{{ item.product_id }}">Prepared</label>
-              <input id="prepared-{{ item.product_id }}" name="prepared_quantity" type="number" min="0" max="{{ item.quantity }}" value="{{ item.prepared_quantity }}" required>
-              <button class="button" type="submit">Update item</button>
-            </form>
-          {% endif %}
-          {% if order.status in ('NEW', 'PREPARING', 'FULFILLED', 'DELIVERED') %}
-            <p>Available unreserved stock: {{ item.available_stock }}</p>
-            <p class="intro">Reserved stock is held for this order. Allocate reserved units to deduct them on delivery.</p>
-            <form method="post" action="{{ url_for('inventory.reserve', order_id=order.id, product_id=item.product_id) }}" class="inventory-form">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <input type="hidden" name="expected_reserved" value="{{ item.reserved }}">
-              <input type="hidden" name="expected_allocated" value="{{ item.allocated }}">
-              <label>Reserved <input name="reserved" type="number" min="0" max="{{ item.quantity }}" value="{{ item.reserved }}" required></label>
-              <label>Allocated <input name="allocated" type="number" min="0" max="{{ item.quantity if order.status != 'DELIVERED' else 0 }}" value="{{ item.allocated }}" required {% if order.status == 'DELIVERED' %}readonly{% endif %}></label>
-              <button class="button">Update stock assignment</button>
-            </form>
-            {% if item.expired_reserved %}<p>{{ item.expired_reserved }} reserved units have expired and cannot be consumed.</p>{% endif %}
+        <div><span>{{ order.currency }} ${{ item.quantity * item.unit_price }}</span>
+          {% if order.status in ('PENDING_REVIEW', 'IN_FULFILLMENT', 'READY_FOR_DELIVERY') %}
+            <p>Allocated: {{ item.allocated }} / {{ item.quantity }} · Available: {{ item.available_stock }}</p>
+            {% if order.status == 'READY_FOR_DELIVERY' and item.allocated != item.quantity %}
+              <p>Legacy order requires reconciliation. Move it back to fulfillment, then mark it ready to allocate stock.</p>
+            {% endif %}
           {% endif %}
         </div>
       </div>
@@ -68,7 +52,7 @@
   {% if order.status == 'DRAFT' and order.created_by == 'ADMIN' %}
     <p><a class="button" href="{{ url_for('admin.edit_order', order_id=order.id) }}">Edit draft</a></p>
   {% endif %}
-  {% if order.status in ('NEW', 'PREPARING', 'FULFILLED', 'DELIVERED') %}
+  {% if order.status in ('PENDING_REVIEW', 'IN_FULFILLMENT', 'READY_FOR_DELIVERY', 'DELIVERED') %}
     <h2>Order coordination</h2>
     <p>Priority: {{ order.priority }}</p>
     <form method="post" action="{{ url_for('fulfillment.set_priority', order_id=order.id) }}" class="editor-form narrow-form">
@@ -113,7 +97,7 @@
       </form>
     </details>
   {% endif %}
-  {% if order.status not in ('NEW', 'PREPARING', 'FULFILLED', 'DELIVERED') %}
+  {% if order.status not in ('PENDING_REVIEW', 'IN_FULFILLMENT', 'READY_FOR_DELIVERY', 'DELIVERED') %}
   <h2>Estimated delivery date</h2>
   <p class="intro">An estimate is not a confirmed delivery date. Leave blank to clear it.</p>
   <form method="post" action="{{ url_for('admin.set_delivery_date', order_id=order.id) }}" class="editor-form narrow-form">

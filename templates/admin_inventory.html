@@ -3,28 +3,45 @@
 {% block content %}
 <section class="admin-page">
   <h1>Inventory<span class="accent">.</span></h1>
-  <p>Expired lots are excluded from available stock. Reserved or allocated expired stock must be released or replaced before consumption.</p>
-  <div class="admin-list">
-    {% for product in products %}
-      <div class="admin-item">
-        <div class="admin-product">
-          {% if product.image_url %}<img class="admin-thumbnail" src="{{ product.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
-          <div><h2>{{ product.name }}</h2><p>Total: {{ product.total }} · Available: {{ product.available_stock }} · Reserved: {{ product.reserved }} · Expired: {{ product.expired_stock }}</p></div>
-        </div>
-        <form method="post" action="{{ url_for('inventory.adjust', product_id=product.id) }}" class="editor-form narrow-form">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-          <label>Action <select name="action"><option value="ADD">Add stock</option><option value="ADJUST">Remove stock</option><option value="DAMAGED">Damaged</option><option value="EXPIRED">Expired</option><option value="WASTE">Waste</option></select></label>
-          <label>Quantity <input type="number" name="quantity" min="1" max="4294967295" required></label>
-          <label>Reason <input name="note" required></label>
-          <button class="button">Record adjustment</button>
-        </form>
-      </div>
-    {% else %}<p>No products.</p>{% endfor %}
+  <div class="dashboard-grid">
+    <div><strong>{{ totals.on_hand }}</strong><span>On Hand</span></div>
+    <div><strong>{{ totals.allocated }}</strong><span>Allocated</span></div>
+    <div><strong>{{ totals.available_stock }}</strong><span>Available</span></div>
   </div>
-  <h2>Stock lots</h2>
-  {% for lot in lots %}<p>{{ lot.name or 'Deleted product' }} · {{ lot.quantity }} · Expires {{ lot.expiration_date or 'not recorded' }}{% if lot.batch_id %} · <a href="{{ url_for('production.batch', batch_id=lot.batch_id) }}">Batch {{ lot.batch_id }}</a>{% endif %}</p>{% else %}<p>No stock lots.</p>{% endfor %}
-  <h2>Recent inventory transactions</h2>
-  {% for event in events %}<p>{{ event.created_at }} UTC · {{ event.name or 'Deleted product' }} · {{ event.action }} · {{ event.quantity }}{% if event.order_id %} · Order {{ event.order_id }}{% endif %}{% if event.note %} · {{ event.note }}{% endif %}</p>{% else %}<p>No transactions.</p>{% endfor %}
-  <p>{% if page > 1 %}<a href="{{ url_for('inventory.index', page=page-1) }}">Newer</a>{% endif %} {% if has_next %}<a href="{{ url_for('inventory.index', page=page+1) }}">Older</a>{% endif %}</p>
+  <form method="get" class="inventory-form">
+    <label>Search name or SKU <input name="q" value="{{ search }}"></label>
+    <label>Stock <select name="filter">
+      <option value="all" {% if stock_filter == 'all' %}selected{% endif %}>All products</option>
+      <option value="low" {% if stock_filter == 'low' %}selected{% endif %}>Low stock (1–5 available)</option>
+      <option value="out" {% if stock_filter == 'out' %}selected{% endif %}>Out of stock</option>
+    </select></label>
+    <button class="button">Search</button>
+  </form>
+  <div class="inventory-table-wrap">
+    <table class="inventory-table">
+      <thead><tr><th>Product</th><th>SKU</th><th>On Hand</th><th>Allocated</th><th>Available</th><th>Actions</th></tr></thead>
+      <tbody>
+      {% for product in products %}
+        <tr>
+          <td><div class="admin-product">{% if product.image_url %}<img class="admin-thumbnail" src="{{ product.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %} {{ product.name }}</div></td>
+          <td>{{ product.sku or '—' }}</td><td>{{ product.on_hand }}</td><td>{{ product.allocated }}</td><td>{{ product.available_stock }}</td>
+          <td>
+            <a href="{{ url_for('inventory.movements', product_id=product.id) }}">View Movements</a> ·
+            <a href="{{ url_for('inventory.allocations', product_id=product.id) }}">View Allocations</a>
+            {% for action, label in [('ADD', 'Add Stock'), ('ADJUST', 'Adjust Stock'), ('REMOVE', 'Remove Stock')] %}
+            <details><summary>{{ label }}</summary>
+              <form method="post" action="{{ url_for('inventory.adjust', product_id=product.id) }}" class="editor-form narrow-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="action" value="{{ action }}">
+                <label>{{ 'New On Hand total' if action == 'ADJUST' else 'Quantity' }} <input name="quantity" type="number" min="{{ 0 if action == 'ADJUST' else 1 }}" max="4294967295" required></label>
+                <label>Reason <input name="note" required></label><button class="button">{{ label }}</button>
+              </form>
+            </details>
+            {% endfor %}
+          </td>
+        </tr>
+      {% else %}<tr><td colspan="6">No products match.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
 </section>
 {% endblock %}

@@ -12,7 +12,7 @@
     {% if order.delivery_notes %}<p>Delivery notes: {{ order.delivery_notes }}</p>{% endif %}
     {% if order.comments %}<p>Customer comments: {{ order.comments }}</p>{% endif %}
     {% for item in items if item.order_id == order.id %}
-      <p>{{ item.name }} · {{ item.quantity }} × {{ order.currency }} ${{ item.unit_price }} · Prepared {{ item.prepared_quantity }}</p>
+      <p>{{ item.name }} · {{ item.quantity }} × {{ order.currency }} ${{ item.unit_price }}</p>
     {% endfor %}
     <p><strong>Total: {{ order.currency }} ${{ order.total }}</strong></p>
   </section>

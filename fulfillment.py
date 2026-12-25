@@ -4,12 +4,12 @@ from datetime import datetime
 from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
 
 from admin import SOURCES, parse_date
-from cart import MAX_QUANTITY, record_status
+from cart import record_status
 from catalog import admin_required, check_csrf, database
 
 
 fulfillment_bp = Blueprint("fulfillment", __name__, url_prefix="/catalog/admin/fulfillment")
-STATES = ("NEW", "PREPARING", "FULFILLED", "DELIVERED", "CLOSED")
+STATES = ("PENDING_REVIEW", "IN_FULFILLMENT", "READY_FOR_DELIVERY", "DELIVERED", "CANCELLED")
 PRIORITIES = ("LOW", "NORMAL", "HIGH", "URGENT")
 PAYMENTS = ("UNPAID", "PARTIALLY_PAID", "PAID", "REFUNDED")
 METHODS = ("PICKUP", "PERSONAL_DELIVERY", "OTHER")
@@ -40,7 +40,7 @@ def index():
         "number", "customer", "source", "status", "created", "estimated", "scheduled", "priority", "product",
         "scheduled_only",
     )}
-    where = ["o.status IN ('NEW','PREPARING','FULFILLED','DELIVERED')"]
+    where = ["o.status IN ('PENDING_REVIEW','IN_FULFILLMENT','READY_FOR_DELIVERY','DELIVERED')"]
     values = []
     if filters["scheduled_only"]:
         if filters["scheduled_only"] != "1":
@@ -81,7 +81,9 @@ def index():
     query = (
         "SELECT o.id, o.customer_name, o.customer_phone, o.source, o.status, o.priority, "
         "o.created_at, o.estimated_delivery_date, o.scheduled_delivery_date, c.name AS account_name, "
-        "COALESCE((SELECT SUM(i.quantity-i.prepared_quantity) FROM shop_order_items i WHERE i.order_id=o.id),0) "
+        "CASE WHEN o.status='DELIVERED' THEN 0 ELSE "
+        "COALESCE((SELECT SUM(i.quantity) FROM shop_order_items i WHERE i.order_id=o.id),0) - "
+        "COALESCE((SELECT SUM(a.quantity) FROM shop_order_allocations a WHERE a.order_id=o.id),0) END "
         "AS outstanding FROM shop_orders o JOIN shop_customers c ON c.id=o.customer_id WHERE "
         + " AND ".join(where) + " ORDER BY " + SORTS[sort] + " " + direction.upper() + ", o.id DESC"
     )
@@ -90,16 +92,19 @@ def index():
         orders = list(db.cursor.fetchall())
         db.cursor.execute(
             "SELECT o.status, o.estimated_delivery_date, o.scheduled_delivery_date, "
-            "COALESCE((SELECT SUM(i.quantity-i.prepared_quantity) FROM shop_order_items i WHERE i.order_id=o.id),0) "
-            "AS outstanding FROM shop_orders o WHERE o.status IN ('NEW','PREPARING','FULFILLED','DELIVERED')"
+            "CASE WHEN o.status='DELIVERED' THEN 0 ELSE "
+            "COALESCE((SELECT SUM(i.quantity) FROM shop_order_items i WHERE i.order_id=o.id),0) - "
+            "COALESCE((SELECT SUM(a.quantity) FROM shop_order_allocations a WHERE a.order_id=o.id),0) END "
+            "AS outstanding FROM shop_orders o "
+            "WHERE o.status IN ('PENDING_REVIEW','IN_FULFILLMENT','READY_FOR_DELIVERY','DELIVERED')"
         )
         all_active = db.cursor.fetchall()
     today = datetime.utcnow().date()
     metrics = {
-        "active": len(all_active),
-        "pending": sum(row["status"] == "NEW" for row in all_active),
-        "production": sum(row["status"] == "PREPARING" for row in all_active),
-        "ready": sum(row["status"] == "FULFILLED" for row in all_active),
+        "active": sum(row["status"] != "DELIVERED" for row in all_active),
+        "pending": sum(row["status"] == "PENDING_REVIEW" for row in all_active),
+        "production": sum(row["status"] == "IN_FULFILLMENT" for row in all_active),
+        "ready": sum(row["status"] == "READY_FOR_DELIVERY" for row in all_active),
         "scheduled": sum(bool(row["scheduled_delivery_date"]) and row["status"] != "DELIVERED" for row in all_active),
         "overdue": sum(
             row["status"] != "DELIVERED" and bool(row["scheduled_delivery_date"] or row["estimated_delivery_date"]) and
@@ -136,37 +141,7 @@ def change_status(order_id):
 @admin_required
 def update_item(order_id, product_id):
     check_csrf()
-    raw = request.form.get("prepared_quantity", "")
-    expected = request.form.get("expected_quantity", "")
-    if (not re.fullmatch(r"[0-9]{1,10}", raw) or int(raw) > MAX_QUANTITY or
-            not re.fullmatch(r"[0-9]{1,10}", expected) or int(expected) > MAX_QUANTITY):
-        flash("Enter a valid prepared quantity.", "error")
-        return redirect(url_for("admin.order", order_id=order_id))
-    with database() as db:
-        order = locked_order(db.cursor, order_id)
-        db.cursor.execute(
-            "SELECT quantity, prepared_quantity FROM shop_order_items "
-            "WHERE order_id=%s AND product_id=%s FOR UPDATE", (order_id, product_id),
-        )
-        item = db.cursor.fetchone()
-        if not item:
-            abort(404)
-        if order["status"] not in ("NEW", "PREPARING", "FULFILLED") or item["prepared_quantity"] != int(expected):
-            flash("The order or item changed. Review it before updating.", "error")
-            return redirect(url_for("admin.order", order_id=order_id))
-        if int(raw) > item["quantity"]:
-            flash("Prepared quantity cannot exceed the ordered quantity.", "error")
-            return redirect(url_for("admin.order", order_id=order_id))
-        if order["status"] == "FULFILLED" and int(raw) < item["quantity"]:
-            flash("Move the order back to preparation before reducing prepared quantities.", "error")
-            return redirect(url_for("admin.order", order_id=order_id))
-        db.cursor.execute(
-            "UPDATE shop_order_items SET prepared_quantity=%s WHERE order_id=%s AND product_id=%s",
-            (int(raw), order_id, product_id),
-        )
-        db.connection.commit()
-    flash("Item progress updated.", "success")
-    return redirect(url_for("admin.order", order_id=order_id))
+    abort(410, description="Prepared quantities are no longer edited independently.")
 
 
 @fulfillment_bp.post("/<int:order_id>/priority")
@@ -178,7 +153,7 @@ def set_priority(order_id):
         abort(400, description="Invalid priority.")
     with database() as db:
         order = locked_order(db.cursor, order_id)
-        if order["status"] not in ("NEW", "PREPARING", "FULFILLED", "DELIVERED"):
+        if order["status"] not in ("PENDING_REVIEW", "IN_FULFILLMENT", "READY_FOR_DELIVERY", "DELIVERED"):
             abort(409, description="Only active orders have priority.")
         db.cursor.execute("UPDATE shop_orders SET priority=%s WHERE id=%s", (priority, order_id))
         db.connection.commit()
@@ -224,7 +199,7 @@ def set_delivery(order_id):
         return redirect(url_for("admin.order", order_id=order_id))
     with database() as db:
         order = locked_order(db.cursor, order_id)
-        if order["status"] not in ("NEW", "PREPARING", "FULFILLED", "DELIVERED"):
+        if order["status"] not in ("PENDING_REVIEW", "IN_FULFILLMENT", "READY_FOR_DELIVERY", "DELIVERED"):
             abort(409, description="Delivery details can only be changed on active orders.")
         db.cursor.execute(
             "UPDATE shop_orders SET estimated_delivery_date=%s, scheduled_delivery_date=%s, "
@@ -254,7 +229,7 @@ def print_orders():
         if len(orders) != len(ids):
             abort(404)
         db.cursor.execute(
-            "SELECT order_id, name, quantity, prepared_quantity, unit_price FROM shop_order_items "
+            "SELECT order_id, name, quantity, unit_price FROM shop_order_items "
             "WHERE order_id IN (" + placeholders + ") ORDER BY order_id, product_id", tuple(ids),
         )
         items = db.cursor.fetchall()

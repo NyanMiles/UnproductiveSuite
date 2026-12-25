@@ -69,7 +69,7 @@ def init_cart():
                 customer_name VARCHAR(150) NULL,
                 customer_phone VARCHAR(16) NULL,
                 comments TEXT NULL,
-                status VARCHAR(32) NOT NULL DEFAULT 'NEW',
+                status VARCHAR(32) NOT NULL DEFAULT 'PENDING_REVIEW',
                 source VARCHAR(32) NOT NULL DEFAULT 'WEBSITE',
                 customer_visible BOOLEAN NOT NULL DEFAULT TRUE,
                 draft_version BIGINT UNSIGNED NOT NULL DEFAULT 0,
@@ -94,7 +94,7 @@ def init_cart():
             ("customer_name", "VARCHAR(150) NULL"),
             ("customer_phone", "VARCHAR(16) NULL"),
             ("comments", "TEXT NULL"),
-            ("status", "VARCHAR(32) NOT NULL DEFAULT 'NEW'"),
+            ("status", "VARCHAR(32) NOT NULL DEFAULT 'PENDING_REVIEW'"),
             ("source", "VARCHAR(32) NOT NULL DEFAULT 'WEBSITE'"),
             ("customer_visible", "BOOLEAN NOT NULL DEFAULT TRUE"),
             ("draft_version", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),
@@ -565,11 +565,11 @@ def checkout():
             "INSERT INTO shop_orders "
             "(customer_id, checkout_revision, currency, total, customer_name, customer_phone, "
             "comments, status, source, created_at) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, 'NEW', 'WEBSITE', UTC_TIMESTAMP())",
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING_REVIEW', 'WEBSITE', UTC_TIMESTAMP())",
             (customer_id, revision, currency, total, customer["name"], customer["phone"], comments or None),
         )
         order_id = db.cursor.lastrowid
-        record_status(db.cursor, order_id, None, "NEW", "WEBSITE")
+        record_status(db.cursor, order_id, None, "PENDING_REVIEW", "WEBSITE")
         for item in items:
             db.cursor.execute(
                 "INSERT INTO shop_order_items (order_id, product_id, name, quantity, unit_price) "

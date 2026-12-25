@@ -357,7 +357,7 @@ class CartTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT product_id FROM shop_cart_items"), [(8,)])
         self.assertEqual(self.rows(
             "SELECT previous_status, status, actor FROM shop_order_status_events"
-        ), [(None, "NEW", "WEBSITE")])
+        ), [(None, "PENDING_REVIEW", "WEBSITE")])
         self.assertIn(b"Order total: MXN $25.00", self.client.get(first.location).data)
         self.assertEqual(self.make_client("2").get(first.location).status_code, 404)
 
@@ -389,7 +389,7 @@ class CartTests(unittest.TestCase):
         self.assertEqual(self.rows(
             "SELECT customer_id, customer_name, customer_phone, comments, status, source, created_at "
             "FROM shop_orders"
-        )[0][:6], (1, "Pat", "+525512345678", "Please call first", "NEW", "WEBSITE"))
+        )[0][:6], (1, "Pat", "+525512345678", "Please call first", "PENDING_REVIEW", "WEBSITE"))
         self.assertIsNotNone(self.rows("SELECT created_at FROM shop_orders")[0][0])
         self.assertEqual(self.rows(
             "SELECT name, quantity, unit_price FROM shop_order_items ORDER BY product_id"
@@ -398,7 +398,7 @@ class CartTests(unittest.TestCase):
         order = self.client.get(response.location)
         for expected in (
             b"ORD-00000001", b"Pat", b"+525512345678", b"Please call first",
-            b"Status: new", b"does not guarantee acceptance", b"confirmed delivery date",
+            b"Status: pending review", b"does not guarantee acceptance", b"confirmed delivery date",
         ):
             self.assertIn(expected, order.data)
         self.assertNotIn(b"New name", order.data)

@@ -1,5 +1,4 @@
 import re
-from datetime import datetime
 
 import click
 from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
@@ -53,6 +52,12 @@ def init_inventory():
                 PRIMARY KEY (order_id, lot_id), FOREIGN KEY (order_id) REFERENCES shop_orders(id),
                 FOREIGN KEY (lot_id) REFERENCES shop_stock_lots(id), INDEX (lot_id)
             ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4""",
+            """CREATE TABLE IF NOT EXISTS shop_order_allocations (
+                order_id BIGINT UNSIGNED NOT NULL, lot_id BIGINT UNSIGNED NOT NULL,
+                quantity INT UNSIGNED NOT NULL,
+                PRIMARY KEY (order_id, lot_id), FOREIGN KEY (order_id) REFERENCES shop_orders(id),
+                FOREIGN KEY (lot_id) REFERENCES shop_stock_lots(id), INDEX (lot_id)
+            ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4""",
             """CREATE TABLE IF NOT EXISTS shop_stock_events (
                 id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
                 product_id INT UNSIGNED NOT NULL, lot_id BIGINT UNSIGNED NULL,
@@ -62,6 +67,9 @@ def init_inventory():
             ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4""",
         ):
             db.cursor.execute(statement)
+        db.cursor.execute("SHOW COLUMNS FROM shop_stock_events")
+        if "administrator" not in {row["Field"] for row in db.cursor.fetchall()}:
+            db.cursor.execute("ALTER TABLE shop_stock_events ADD COLUMN administrator VARCHAR(64) NULL")
         db.cursor.execute("SELECT name FROM shop_stock_migrations WHERE name=%s FOR UPDATE", ("opening-stock",))
         if not db.cursor.fetchone():
             db.cursor.execute("SELECT product_id, quantity FROM shop_inventory ORDER BY product_id")
@@ -70,7 +78,8 @@ def init_inventory():
                     "INSERT INTO shop_stock_lots (product_id, quantity, created_at) VALUES (%s, %s, UTC_TIMESTAMP())",
                     (row["product_id"], row["quantity"]),
                 )
-                event(db.cursor, row["product_id"], db.cursor.lastrowid, "OPENING", row["quantity"])
+                event(db.cursor, row["product_id"], db.cursor.lastrowid, "OPENING", row["quantity"],
+                      note="Imported opening stock", administrator="System migration")
             db.cursor.execute(
                 "SELECT i.product_id, MIN(i.name) AS name FROM shop_order_items i "
                 "LEFT JOIN catalog_products p ON p.id=i.product_id WHERE p.id IS NULL GROUP BY i.product_id"
@@ -85,11 +94,98 @@ def init_inventory():
     click.echo("Inventory ledger is ready.")
 
 
-def event(cursor, product_id, lot_id, action, quantity, order_id=None, batch_id=None, note=None):
+@click.command("migrate-fulfillment")
+@click.option("--apply", "apply_changes", is_flag=True, help="Apply the migration after reviewing the report.")
+def migrate_fulfillment(apply_changes):
+    """Report legacy fulfillment data, optionally migrating it without deleting it."""
+    with database() as db:
+        db.cursor.execute("SELECT name FROM shop_stock_migrations WHERE name=%s", ("fulfillment-v3",))
+        if db.cursor.fetchone():
+            click.echo("Fulfillment migration already applied.")
+            return
+        db.cursor.execute(
+            "SELECT o.id, o.status, i.product_id, i.quantity, i.prepared_quantity "
+            "FROM shop_orders o JOIN shop_order_items i ON i.order_id=o.id "
+            "WHERE i.prepared_quantity>0 ORDER BY o.id,i.product_id"
+        )
+        for row in db.cursor.fetchall():
+            click.echo(f"Legacy prepared: order={row['id']} status={row['status']} product={row['product_id']} "
+                       f"prepared={row['prepared_quantity']} ordered={row['quantity']}")
+        db.cursor.execute(
+            "SELECT r.order_id, r.lot_id, r.quantity, r.allocated, l.product_id, l.quantity AS on_hand, "
+            "o.status, i.quantity AS ordered FROM shop_stock_reservations r "
+            "JOIN shop_stock_lots l ON l.id=r.lot_id JOIN shop_orders o ON o.id=r.order_id "
+            "LEFT JOIN shop_order_items i ON i.order_id=o.id AND i.product_id=l.product_id "
+            "ORDER BY r.order_id,r.lot_id"
+        )
+        rows = list(db.cursor.fetchall())
+        active = ("NEW", "PREPARING", "FULFILLED", "PENDING_REVIEW", "IN_FULFILLMENT", "READY_FOR_DELIVERY")
+        by_lot, by_item, problems = {}, {}, []
+        for row in rows:
+            click.echo(f"Legacy reservation: order={row['order_id']} status={row['status']} "
+                       f"product={row['product_id']} lot={row['lot_id']} reserved={row['quantity']} "
+                       f"allocated={row['allocated']}")
+            if row["status"] in active:
+                key = (row["order_id"], row["product_id"])
+                by_item[key] = by_item.get(key, 0) + row["quantity"]
+                by_lot[row["lot_id"]] = by_lot.get(row["lot_id"], 0) + row["quantity"]
+                if (row["ordered"] is None or row["allocated"] > row["quantity"] or
+                        by_item[key] > row["ordered"] or by_lot[row["lot_id"]] > row["on_hand"]):
+                    problems.append(f"order={row['order_id']} product={row['product_id']} lot={row['lot_id']}")
+            else:
+                click.echo("  Historical reservation will not be held in available inventory.")
+        db.cursor.execute(
+            "SELECT o.id, i.product_id, i.quantity FROM shop_orders o "
+            "JOIN shop_order_items i ON i.order_id=o.id "
+            "WHERE o.status IN ('FULFILLED','READY_FOR_DELIVERY') ORDER BY o.id,i.product_id"
+        )
+        for item in db.cursor.fetchall():
+            held = by_item.get((item["id"], item["product_id"]), 0)
+            if held != item["quantity"]:
+                click.echo(f"Ready order needs reconciliation: order={item['id']} product={item['product_id']} "
+                           f"ordered={item['quantity']} reserved={held}")
+        if problems:
+            for problem in problems:
+                click.echo("Inconsistent legacy reservation: " + problem)
+            raise click.ClickException("Inconsistent legacy reservation; reconcile it before migration.")
+        click.echo("Active reservations will become allocations; historical reservations and prepared values are retained.")
+        click.echo("Delivered and closed orders will not consume additional stock.")
+        if not apply_changes:
+            click.echo("Report only. Back up the database, stop writes, review this report, then run with --apply.")
+            return
+        for row in rows:
+            if row["status"] in active and row["quantity"]:
+                db.cursor.execute(
+                    "INSERT INTO shop_order_allocations (order_id, lot_id, quantity) VALUES (%s,%s,%s)",
+                    (row["order_id"], row["lot_id"], row["quantity"]),
+                )
+        mapping = {
+            "NEW": "PENDING_REVIEW", "PREPARING": "IN_FULFILLMENT",
+            "FULFILLED": "READY_FOR_DELIVERY", "CLOSED": "DELIVERED", "REJECTED": "CANCELLED",
+        }
+        for previous, target in mapping.items():
+            db.cursor.execute("SELECT id FROM shop_orders WHERE status=%s ORDER BY id", (previous,))
+            ids = [row["id"] for row in db.cursor.fetchall()]
+            for order_id in ids:
+                db.cursor.execute(
+                    "INSERT INTO shop_order_status_events "
+                    "(order_id,previous_status,status,reason,actor,kind,created_at) "
+                    "VALUES (%s,%s,%s,%s,'MIGRATION','ORDER',UTC_TIMESTAMP())",
+                    (order_id, previous, target, "Simplified fulfillment migration"),
+                )
+            db.cursor.execute("UPDATE shop_orders SET status=%s WHERE status=%s", (target, previous))
+        db.cursor.execute("INSERT INTO shop_stock_migrations (name) VALUES (%s)", ("fulfillment-v3",))
+        db.connection.commit()
+    click.echo("Fulfillment migration applied. Review ready orders with incomplete allocations.")
+
+
+def event(cursor, product_id, lot_id, action, quantity, order_id=None, batch_id=None, note=None,
+          administrator="Shared administrator"):
     cursor.execute(
-        "INSERT INTO shop_stock_events (product_id, lot_id, order_id, batch_id, action, quantity, note, created_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, UTC_TIMESTAMP())",
-        (product_id, lot_id, order_id, batch_id, action, quantity, note),
+        "INSERT INTO shop_stock_events "
+        "(product_id, lot_id, order_id, batch_id, action, quantity, note, administrator, created_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, UTC_TIMESTAMP())",
+        (product_id, lot_id, order_id, batch_id, action, quantity, note, administrator),
     )
 
 
@@ -118,71 +214,100 @@ def lock_product(cursor, product_id):
 
 def lot_rows(cursor, product_id):
     cursor.execute(
-        "SELECT l.id, l.product_id, l.quantity, l.expiration_date, l.batch_id, "
-        "COALESCE((SELECT SUM(r.quantity) FROM shop_stock_reservations r WHERE r.lot_id=l.id),0) AS reserved "
+        "SELECT l.id, l.product_id, l.quantity, l.expiration_date, l.batch_id "
         "FROM shop_stock_lots l WHERE l.product_id=%s ORDER BY l.id FOR UPDATE", (product_id,),
     )
-    return list(cursor.fetchall())
-
-
-def expired(lot):
-    return bool(lot["expiration_date"] and str(lot["expiration_date"]) < datetime.utcnow().date().isoformat())
-
-
-def release_order(cursor, order_id, consume=False):
+    lots = list(cursor.fetchall())
     cursor.execute(
-        "SELECT r.lot_id, r.quantity, r.allocated, l.product_id, l.expiration_date "
-        "FROM shop_stock_reservations r JOIN shop_stock_lots l ON l.id=r.lot_id "
+        "SELECT a.lot_id, a.quantity FROM shop_order_allocations a "
+        "JOIN shop_stock_lots l ON l.id=a.lot_id WHERE l.product_id=%s ORDER BY a.lot_id FOR UPDATE",
+        (product_id,),
+    )
+    allocated = {}
+    for row in cursor.fetchall():
+        allocated[row["lot_id"]] = allocated.get(row["lot_id"], 0) + row["quantity"]
+    for lot in lots:
+        lot["reserved"] = allocated.get(lot["id"], 0)
+    return lots
+
+
+def release_order(cursor, order_id):
+    cursor.execute(
+        "SELECT DISTINCT l.product_id FROM shop_order_allocations a "
+        "JOIN shop_stock_lots l ON l.id=a.lot_id WHERE a.order_id=%s ORDER BY l.product_id", (order_id,),
+    )
+    for row in cursor.fetchall():
+        lock_product(cursor, row["product_id"])
+    cursor.execute(
+        "SELECT r.lot_id, r.quantity, l.product_id "
+        "FROM shop_order_allocations r JOIN shop_stock_lots l ON l.id=r.lot_id "
         "WHERE r.order_id=%s ORDER BY l.product_id, l.id FOR UPDATE", (order_id,),
     )
-    reservations = list(cursor.fetchall())
-    if consume and any(row["allocated"] and expired(row) for row in reservations):
-        raise ValueError("Allocated stock has expired. Release or replace it before completing the order.")
-    for row in reservations:
-        if consume and row["allocated"]:
-            cursor.execute(
-                "UPDATE shop_stock_lots SET quantity=quantity-%s WHERE id=%s AND quantity >= %s",
-                (row["allocated"], row["lot_id"], row["allocated"]),
-            )
-            if cursor.rowcount != 1:
-                raise ValueError("Stock changed. Review the order before completing it.")
-            event(cursor, row["product_id"], row["lot_id"], "CONSUME", -row["allocated"], order_id)
-        remaining = row["quantity"] - (row["allocated"] if consume else 0)
-        if remaining:
-            event(cursor, row["product_id"], row["lot_id"], "RELEASE", remaining, order_id)
-    cursor.execute("DELETE FROM shop_stock_reservations WHERE order_id=%s", (order_id,))
+    for row in cursor.fetchall():
+        event(cursor, row["product_id"], row["lot_id"], "RELEASE", 0, order_id,
+              note=f"Released {row['quantity']} allocated units")
+    cursor.execute("DELETE FROM shop_order_allocations WHERE order_id=%s", (order_id,))
+
+
+def allocate_order(cursor, order_id):
+    cursor.execute("SELECT product_id, quantity FROM shop_order_items WHERE order_id=%s ORDER BY product_id", (order_id,))
+    items = list(cursor.fetchall())
+    if not items:
+        raise ValueError("An order must contain products before it can be ready.")
+    for item in items:
+        lock_product(cursor, item["product_id"])
+    for item in items:
+        lots = lot_rows(cursor, item["product_id"])
+        cursor.execute(
+            "SELECT a.quantity FROM shop_order_allocations a "
+            "JOIN shop_stock_lots l ON l.id=a.lot_id WHERE a.order_id=%s AND l.product_id=%s FOR UPDATE",
+            (order_id, item["product_id"]),
+        )
+        current = sum(row["quantity"] for row in cursor.fetchall())
+        remaining = item["quantity"] - current
+        if remaining < 0 or sum(lot["quantity"] - lot["reserved"] for lot in lots) < remaining:
+            raise ValueError("Insufficient available stock to allocate the complete order.")
+        for lot in lots:
+            amount = min(remaining, lot["quantity"] - lot["reserved"])
+            if amount:
+                cursor.execute(
+                    "INSERT INTO shop_order_allocations (order_id, lot_id, quantity) VALUES (%s,%s,%s) "
+                    "ON DUPLICATE KEY UPDATE quantity=quantity+VALUES(quantity)", (order_id, lot["id"], amount),
+                )
+                event(cursor, item["product_id"], lot["id"], "ALLOCATE", 0, order_id,
+                      note=f"Allocated {amount} units")
+                remaining -= amount
+            if not remaining:
+                break
 
 
 def consume_allocated(cursor, order_id):
+    cursor.execute("SELECT product_id, quantity FROM shop_order_items WHERE order_id=%s ORDER BY product_id", (order_id,))
+    items = list(cursor.fetchall())
+    for item in items:
+        lock_product(cursor, item["product_id"])
     cursor.execute(
-        "SELECT r.lot_id, r.quantity, r.allocated, l.product_id, l.expiration_date "
-        "FROM shop_stock_reservations r JOIN shop_stock_lots l ON l.id=r.lot_id "
+        "SELECT r.lot_id, r.quantity, l.product_id "
+        "FROM shop_order_allocations r JOIN shop_stock_lots l ON l.id=r.lot_id "
         "WHERE r.order_id=%s ORDER BY l.product_id, l.id FOR UPDATE", (order_id,),
     )
-    reservations = list(cursor.fetchall())
-    if any(row["allocated"] and expired(row) for row in reservations):
-        raise ValueError("Allocated stock has expired. Release or replace it before delivery.")
-    for row in reservations:
-        if not row["allocated"]:
-            continue
+    allocations = list(cursor.fetchall())
+    totals = {}
+    for row in allocations:
+        totals[row["product_id"]] = totals.get(row["product_id"], 0) + row["quantity"]
+    if (not items or set(totals) != {item["product_id"] for item in items} or
+            any(totals.get(item["product_id"], 0) != item["quantity"] for item in items)):
+        raise ValueError("Order is not fully allocated. Return it to fulfillment and mark it ready again.")
+    for row in allocations:
         cursor.execute(
             "UPDATE shop_stock_lots SET quantity=quantity-%s WHERE id=%s AND quantity >= %s",
-            (row["allocated"], row["lot_id"], row["allocated"]),
+            (row["quantity"], row["lot_id"], row["quantity"]),
         )
         if cursor.rowcount != 1:
             raise ValueError("Stock changed. Review the order before delivery.")
-        event(cursor, row["product_id"], row["lot_id"], "CONSUME", -row["allocated"], order_id)
-        remaining = row["quantity"] - row["allocated"]
-        if remaining:
-            cursor.execute(
-                "UPDATE shop_stock_reservations SET quantity=%s, allocated=0 WHERE order_id=%s AND lot_id=%s",
-                (remaining, order_id, row["lot_id"]),
-            )
-        else:
-            cursor.execute(
-                "DELETE FROM shop_stock_reservations WHERE order_id=%s AND lot_id=%s",
-                (order_id, row["lot_id"]),
-            )
+        event(cursor, row["product_id"], row["lot_id"], "CONSUME", -row["quantity"], order_id,
+              note="Order delivered")
+    cursor.execute("DELETE FROM shop_order_allocations WHERE order_id=%s", (order_id,))
 
 
 @inventory_bp.after_request
@@ -194,41 +319,32 @@ def prevent_caching(response):
 @inventory_bp.get("/")
 @admin_required
 def index():
-    raw_page = request.args.get("page", "1")
-    if (not re.fullmatch(r"[1-9][0-9]{0,17}", raw_page) or
-            (int(raw_page) - 1) * 100 > 9223372036854775807):
-        abort(400, description="Invalid page.")
-    page = int(raw_page)
+    search = request.args.get("q", "").strip()
+    stock_filter = request.args.get("filter", "all")
+    if stock_filter not in ("all", "low", "out"):
+        abort(400, description="Invalid inventory filter.")
     with database() as db:
-        db.cursor.execute("SELECT id, name, image_url, available FROM catalog_products ORDER BY name, id")
+        db.cursor.execute("SELECT id, name, sku, image_url FROM catalog_products ORDER BY name, id")
         products = list(db.cursor.fetchall())
         db.cursor.execute(
-            "SELECT a.product_id AS id, a.name, NULL AS image_url, 0 AS available FROM shop_stock_archived_products a "
+            "SELECT a.product_id AS id, a.name, NULL AS sku, NULL AS image_url FROM shop_stock_archived_products a "
             "LEFT JOIN catalog_products p ON p.id=a.product_id WHERE p.id IS NULL ORDER BY a.name, a.product_id"
         )
         products.extend(db.cursor.fetchall())
         for product in products:
             lots = lot_rows(db.cursor, product["id"])
-            product["total"] = sum(lot["quantity"] for lot in lots)
-            product["reserved"] = sum(lot["reserved"] for lot in lots)
-            product["available_stock"] = sum(lot["quantity"] - lot["reserved"] for lot in lots if not expired(lot))
-            product["expired_stock"] = sum(lot["quantity"] for lot in lots if expired(lot))
-        db.cursor.execute(
-            "SELECT e.*, COALESCE(p.name,a.name) AS name FROM shop_stock_events e "
-            "LEFT JOIN catalog_products p ON p.id=e.product_id "
-            "LEFT JOIN shop_stock_archived_products a ON a.product_id=e.product_id "
-            "ORDER BY e.id DESC LIMIT %s OFFSET %s", (101, (page - 1) * 100),
-        )
-        events = list(db.cursor.fetchall())
-        db.cursor.execute(
-            "SELECT l.*, COALESCE(p.name,a.name) AS name FROM shop_stock_lots l "
-            "LEFT JOIN catalog_products p ON p.id=l.product_id "
-            "LEFT JOIN shop_stock_archived_products a ON a.product_id=l.product_id "
-            "WHERE l.quantity>0 ORDER BY l.product_id, l.expiration_date, l.id"
-        )
-        lots = db.cursor.fetchall()
-    return render_template("admin_inventory.html", products=products, events=events[:100], lots=lots,
-                           page=page, has_next=len(events) > 100)
+            product["on_hand"] = sum(lot["quantity"] for lot in lots)
+            product["allocated"] = sum(lot["reserved"] for lot in lots)
+            product["available_stock"] = product["on_hand"] - product["allocated"]
+    totals = {key: sum(product[key] for product in products) for key in ("on_hand", "allocated", "available_stock")}
+    products = [product for product in products
+                if search.casefold() in product["name"].casefold() or
+                search.casefold() in (product["sku"] or "").casefold()]
+    if stock_filter == "low":
+        products = [product for product in products if 0 < product["available_stock"] <= 5]
+    elif stock_filter == "out":
+        products = [product for product in products if product["available_stock"] == 0]
+    return render_template("admin_inventory.html", products=products, totals=totals, search=search, stock_filter=stock_filter)
 
 
 @inventory_bp.post("/<int:product_id>/adjust")
@@ -236,27 +352,28 @@ def index():
 def adjust(product_id):
     check_csrf()
     try:
-        quantity = parse_quantity(request.form.get("quantity", ""), positive=True)
         action = request.form.get("action", "")
+        quantity = parse_quantity(request.form.get("quantity", ""), positive=action != "ADJUST")
         note = request.form.get("note", "").strip()
-        if action not in ("ADD", "ADJUST", "DAMAGED", "EXPIRED", "WASTE") or not note or len(note.encode("utf-8")) > 65535:
+        if action not in ("ADD", "ADJUST", "REMOVE") or not note or len(note.encode("utf-8")) > 65535:
             raise ValueError("Choose an adjustment type and enter a reason.")
         with database() as db:
             lock_product(db.cursor, product_id)
-            if action == "ADD":
+            lots = lot_rows(db.cursor, product_id)
+            on_hand = sum(lot["quantity"] for lot in lots)
+            delta = quantity if action == "ADD" else quantity - on_hand if action == "ADJUST" else -quantity
+            if on_hand + delta > MAX_QUANTITY:
+                raise ValueError("On-hand stock exceeds the supported quantity.")
+            if delta > 0:
                 db.cursor.execute(
                     "INSERT INTO shop_stock_lots (product_id, quantity, created_at) VALUES (%s, %s, UTC_TIMESTAMP())",
-                    (product_id, quantity),
+                    (product_id, delta),
                 )
-                event(db.cursor, product_id, db.cursor.lastrowid, "ADJUST_ADD", quantity, note=note)
-            else:
-                lots = lot_rows(db.cursor, product_id)
-                if action == "EXPIRED":
-                    lots = [lot for lot in lots if expired(lot)]
-                lots.sort(key=lambda lot: (not expired(lot), str(lot["expiration_date"] or "9999-12-31"), lot["id"]))
-                if sum(lot["quantity"] - lot["reserved"] for lot in lots) < quantity:
-                    raise ValueError("Not enough unreserved stock for this adjustment.")
-                remaining = quantity
+                event(db.cursor, product_id, db.cursor.lastrowid, action, delta, note=note)
+            elif delta < 0:
+                if sum(lot["quantity"] - lot["reserved"] for lot in lots) < -delta:
+                    raise ValueError("Cannot remove allocated stock or reduce stock below zero.")
+                remaining = -delta
                 for lot in lots:
                     amount = min(remaining, lot["quantity"] - lot["reserved"])
                     if amount:
@@ -265,6 +382,8 @@ def adjust(product_id):
                         remaining -= amount
                     if not remaining:
                         break
+            else:
+                raise ValueError("The adjustment does not change stock.")
             db.connection.commit()
     except ValueError as exc:
         flash(str(exc), "error")
@@ -277,75 +396,28 @@ def adjust(product_id):
 @admin_required
 def reserve(order_id, product_id):
     check_csrf()
-    try:
-        desired = parse_quantity(request.form.get("reserved", ""))
-        allocated = parse_quantity(request.form.get("allocated", ""))
-        expected = parse_quantity(request.form.get("expected_reserved", ""))
-        expected_allocated = parse_quantity(request.form.get("expected_allocated", ""))
-        if allocated > desired:
-            raise ValueError("Allocated quantity cannot exceed the reservation.")
-        with database() as db:
-            db.cursor.execute("SELECT status FROM shop_orders WHERE id=%s FOR UPDATE", (order_id,))
-            order = db.cursor.fetchone()
-            if not order:
-                abort(404)
-            if order["status"] not in ("NEW", "PREPARING", "FULFILLED", "DELIVERED"):
-                raise ValueError("Only active orders may reserve stock.")
-            if order["status"] == "DELIVERED" and allocated:
-                raise ValueError("Delivered stock has already been consumed; only unallocated reservations can change.")
-            lock_product(db.cursor, product_id)
-            db.cursor.execute("SELECT quantity FROM shop_order_items WHERE order_id=%s AND product_id=%s", (order_id, product_id))
-            item = db.cursor.fetchone()
-            if not item:
-                abort(404)
-            consumed = 0
-            if order["status"] == "DELIVERED":
-                db.cursor.execute(
-                    "SELECT COALESCE(-SUM(quantity),0) AS consumed FROM shop_stock_events "
-                    "WHERE order_id=%s AND product_id=%s AND action='CONSUME'", (order_id, product_id),
-                )
-                consumed = db.cursor.fetchone()["consumed"]
-            if desired > item["quantity"] - consumed:
-                raise ValueError("Reservations cannot exceed the ordered quantity.")
-            lots = lot_rows(db.cursor, product_id)
-            db.cursor.execute(
-                "SELECT r.lot_id, r.quantity, r.allocated FROM shop_stock_reservations r "
-                "JOIN shop_stock_lots l ON l.id=r.lot_id WHERE r.order_id=%s AND l.product_id=%s "
-                "ORDER BY l.id FOR UPDATE", (order_id, product_id),
-            )
-            current = {row["lot_id"]: row for row in db.cursor.fetchall()}
-            if sum(row["quantity"] for row in current.values()) != expected or sum(row["allocated"] for row in current.values()) != expected_allocated:
-                raise ValueError("Reservation changed. Review it before updating.")
-            eligible = [lot for lot in lots if not expired(lot)]
-            eligible.sort(key=lambda lot: (str(lot["expiration_date"] or "9999-12-31"), lot["id"]))
-            capacity = sum(lot["quantity"] - lot["reserved"] + current.get(lot["id"], {}).get("quantity", 0) for lot in eligible)
-            if desired > capacity:
-                raise ValueError("Not enough unexpired, unreserved stock.")
-            for lot_id, row in current.items():
-                event(db.cursor, product_id, lot_id, "RELEASE", row["quantity"], order_id)
-            db.cursor.execute(
-                "DELETE FROM shop_stock_reservations WHERE order_id=%s AND lot_id IN "
-                "(SELECT id FROM shop_stock_lots WHERE product_id=%s)", (order_id, product_id),
-            )
-            remaining, remaining_allocated = desired, allocated
-            for lot in eligible:
-                amount = min(remaining, lot["quantity"] - lot["reserved"] + current.get(lot["id"], {}).get("quantity", 0))
-                if amount:
-                    assigned = min(amount, remaining_allocated)
-                    db.cursor.execute(
-                        "INSERT INTO shop_stock_reservations (order_id, lot_id, quantity, allocated) VALUES (%s,%s,%s,%s)",
-                        (order_id, lot["id"], amount, assigned),
-                    )
-                    event(db.cursor, product_id, lot["id"], "RESERVE", amount, order_id)
-                    if assigned:
-                        event(db.cursor, product_id, lot["id"], "ALLOCATE", assigned, order_id)
-                    remaining -= amount
-                    remaining_allocated -= assigned
-                if not remaining:
-                    break
-            db.connection.commit()
-    except ValueError as exc:
-        flash(str(exc), "error")
-    else:
-        flash("Reservation updated.", "success")
-    return redirect(url_for("admin.order", order_id=order_id))
+    abort(410, description="Stock is allocated automatically when an order is ready for delivery.")
+
+
+@inventory_bp.get("/<int:product_id>/movements")
+@admin_required
+def movements(product_id):
+    with database() as db:
+        product = lock_product(db.cursor, product_id)
+        db.cursor.execute("SELECT * FROM shop_stock_events WHERE product_id=%s ORDER BY id DESC", (product_id,))
+        events = db.cursor.fetchall()
+    return render_template("inventory_detail.html", product=product, events=events, allocations=None)
+
+
+@inventory_bp.get("/<int:product_id>/allocations")
+@admin_required
+def allocations(product_id):
+    with database() as db:
+        product = lock_product(db.cursor, product_id)
+        db.cursor.execute(
+            "SELECT a.order_id, o.status, SUM(a.quantity) AS quantity FROM shop_order_allocations a "
+            "JOIN shop_stock_lots l ON l.id=a.lot_id JOIN shop_orders o ON o.id=a.order_id "
+            "WHERE l.product_id=%s GROUP BY a.order_id,o.status ORDER BY a.order_id", (product_id,),
+        )
+        rows = db.cursor.fetchall()
+    return render_template("inventory_detail.html", product=product, events=None, allocations=rows)

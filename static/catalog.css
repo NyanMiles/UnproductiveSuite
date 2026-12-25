@@ -130,3 +130,7 @@ button,a{touch-action:manipulation}
 @media(max-width:750px){.cart-item{align-items:flex-start;flex-direction:column}.cart-actions{flex-wrap:wrap}}
 @media(max-width:750px){.hero{grid-template-columns:1fr;gap:40px;padding-top:55px}.hero-art{min-height:260px}.art-circle{width:180px;height:180px}.art-sun{font-size:95px}.product-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.section-heading>p{display:none}.admin-heading{align-items:start;flex-direction:column}.header-inner nav{gap:20px}}
 @media(max-width:420px){.brand{font-size:9px}.header-inner{height:auto;min-height:76px;gap:12px;flex-wrap:wrap;padding-top:12px;padding-bottom:12px}.header-inner nav{gap:12px;flex-wrap:wrap}.hero h1{font-size:48px}.product-title{display:block}.product-title>span{display:block;margin-top:7px}.site-footer{flex-direction:column}.admin-actions{gap:12px}}
+.inventory-table-wrap { overflow-x: auto; }
+.inventory-table { width: 100%; border-collapse: collapse; }
+.inventory-table th, .inventory-table td { padding: .75rem; text-align: left; vertical-align: top; border-bottom: 1px solid #ddd; }
+.inventory-table summary { cursor: pointer; }

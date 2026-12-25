@@ -8,7 +8,7 @@ from customers import customers_bp
 from cart import cart_bp, init_cart
 from admin import admin_bp, init_admin
 from fulfillment import fulfillment_bp
-from inventory import init_inventory, inventory_bp
+from inventory import init_inventory, inventory_bp, migrate_fulfillment
 from production import production_bp
 from dotenv import load_dotenv
 
@@ -39,6 +39,7 @@ app.cli.add_command(init_customers)
 app.cli.add_command(init_cart)
 app.cli.add_command(init_admin)
 app.cli.add_command(init_inventory)
+app.cli.add_command(migrate_fulfillment)
 
 @app.route("/")
 def home():

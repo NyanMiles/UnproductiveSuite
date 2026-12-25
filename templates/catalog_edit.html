@@ -9,6 +9,8 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <label for="name">Name</label>
     <input id="name" name="name" maxlength="150" value="{{ product.name or '' }}" required>
+    <label for="sku">SKU <span class="optional">optional</span></label>
+    <input id="sku" name="sku" maxlength="100" value="{{ product.sku or '' }}">
     <label for="category">Category</label>
     <input id="category" name="category" maxlength="100" value="{{ product.category or '' }}" required>
     <label for="price">Price</label>

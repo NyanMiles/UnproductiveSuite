@@ -4,7 +4,7 @@ from flask import Blueprint, abort, flash, redirect, render_template, request, u
 from admin import parse_date
 from catalog import admin_required, check_csrf, database
 from fulfillment import PRIORITIES
-from inventory import event, expired, lock_product, parse_quantity
+from inventory import event, lock_product, parse_quantity
 
 
 production_bp = Blueprint("production", __name__, url_prefix="/catalog/admin/production")
@@ -27,30 +27,24 @@ def backlog():
         abort(400, description="Invalid delivery date.")
     with database() as db:
         db.cursor.execute(
-            "SELECT i.product_id, i.name, i.quantity, i.prepared_quantity, o.id AS order_id, "
+            "SELECT i.product_id, i.name, i.quantity, o.id AS order_id, "
+            "COALESCE((SELECT SUM(a.quantity) FROM shop_order_allocations a "
+            "JOIN shop_stock_lots s ON s.id=a.lot_id WHERE a.order_id=i.order_id "
+            "AND s.product_id=i.product_id),0) AS allocated, "
             "o.customer_name, o.estimated_delivery_date, o.scheduled_delivery_date "
-            "FROM shop_order_items i JOIN shop_orders o ON o.id=i.order_id WHERE o.status IN ('NEW','PREPARING') "
+            "FROM shop_order_items i JOIN shop_orders o ON o.id=i.order_id "
+            "WHERE o.status IN ('PENDING_REVIEW','IN_FULFILLMENT','READY_FOR_DELIVERY') "
             "ORDER BY i.product_id, o.id"
         )
         items = db.cursor.fetchall()
         db.cursor.execute(
             "SELECT l.id, l.product_id, l.quantity, l.expiration_date, "
-            "COALESCE((SELECT SUM(r.quantity) FROM shop_stock_reservations r WHERE r.lot_id=l.id),0) AS reserved "
+            "COALESCE((SELECT SUM(r.quantity) FROM shop_order_allocations r WHERE r.lot_id=l.id),0) AS allocated "
             "FROM shop_stock_lots l"
         )
         lots = list(db.cursor.fetchall())
-        db.cursor.execute(
-            "SELECT r.order_id, l.product_id, l.expiration_date, r.quantity "
-            "FROM shop_stock_reservations r JOIN shop_stock_lots l ON l.id=r.lot_id"
-        )
-        reservations = db.cursor.fetchall()
         db.cursor.execute("SELECT product_id, priority FROM shop_production_priorities")
         priorities = {row["product_id"]: row["priority"] for row in db.cursor.fetchall()}
-    reserved_by_order = {}
-    for row in reservations:
-        if not expired(row):
-            key = (row["order_id"], row["product_id"])
-            reserved_by_order[key] = reserved_by_order.get(key, 0) + row["quantity"]
     grouped = {}
     for item in items:
         due = item["scheduled_delivery_date"] or item["estimated_delivery_date"]
@@ -58,22 +52,20 @@ def backlog():
             continue
         product_id = item["product_id"]
         group = grouped.setdefault(product_id, {
-            "id": product_id, "name": item["name"], "demand": 0, "prepared": 0, "outstanding": 0,
-            "coverage": 0, "orders": [], "earliest": None, "priority": priorities.get(product_id, "NORMAL"),
+            "id": product_id, "name": item["name"], "demand": 0, "outstanding": 0,
+            "orders": [], "earliest": None, "priority": priorities.get(product_id, "NORMAL"),
         })
-        outstanding = item["quantity"] - item["prepared_quantity"]
+        outstanding = item["quantity"] - item["allocated"]
         group["demand"] += item["quantity"]
-        group["prepared"] += item["prepared_quantity"]
         group["outstanding"] += outstanding
-        group["coverage"] += min(outstanding, reserved_by_order.get((item["order_id"], product_id), 0))
         group["orders"].append(item)
         if due and (not group["earliest"] or str(due) < str(group["earliest"])):
             group["earliest"] = due
     for group in grouped.values():
         product_lots = [lot for lot in lots if lot["product_id"] == group["id"]]
-        group["reserved"] = sum(lot["reserved"] for lot in product_lots)
-        group["available"] = sum(lot["quantity"] - lot["reserved"] for lot in product_lots if not expired(lot))
-        group["required"] = max(0, group["outstanding"] - group["coverage"] - group["available"])
+        group["allocated"] = sum(lot["allocated"] for lot in product_lots)
+        group["available"] = sum(lot["quantity"] - lot["allocated"] for lot in product_lots)
+        group["required"] = max(0, group["outstanding"] - group["available"])
     rank = {"URGENT": 0, "HIGH": 1, "NORMAL": 2, "LOW": 3}
     groups = sorted(grouped.values(), key=lambda group: (rank[group["priority"]], group["name"].lower(), group["id"]))
     return render_template("production_backlog.html", groups=groups, priorities=PRIORITIES,
@@ -122,8 +114,8 @@ def batches():
                         "WHERE o.id=%s AND i.product_id=%s FOR UPDATE", (order_id, product_id),
                     )
                     order = db.cursor.fetchone()
-                    if not order or order["status"] not in ("NEW", "PREPARING"):
-                        raise ValueError("Selected orders must be new or preparing and contain the product.")
+                    if not order or order["status"] not in ("PENDING_REVIEW", "IN_FULFILLMENT", "READY_FOR_DELIVERY"):
+                        raise ValueError("Selected orders must be active and contain the product.")
                 product = lock_product(db.cursor, product_id)
                 db.cursor.execute(
                     "INSERT INTO shop_production_batches "
@@ -163,14 +155,11 @@ def batch(batch_id):
             produced = parse_quantity(request.form.get("produced_quantity", ""))
             defective = parse_quantity(request.form.get("defective_quantity", ""))
             production_date = parse_date(request.form.get("production_date", "").strip())
-            expiration_date = parse_date(request.form.get("expiration_date", "").strip())
             notes = request.form.get("notes", "").strip()
             if defective > produced or len(notes.encode("utf-8")) > 65535:
                 raise ValueError("Defective quantity cannot exceed produced quantity, and notes must fit.")
             if target == "COMPLETED" and not production_date:
                 raise ValueError("Enter the production date before completing the batch.")
-            if expiration_date and production_date and expiration_date < production_date:
-                raise ValueError("Expiration cannot precede production.")
             with database() as db:
                 db.cursor.execute("SELECT * FROM shop_production_batches WHERE id=%s FOR UPDATE", (batch_id,))
                 row = db.cursor.fetchone()
@@ -183,17 +172,18 @@ def batch(batch_id):
                 lock_product(db.cursor, row["product_id"])
                 db.cursor.execute(
                     "UPDATE shop_production_batches SET produced_quantity=%s, defective_quantity=%s, "
-                    "production_date=%s, expiration_date=%s, notes=%s, status=%s, version=version+1 WHERE id=%s",
-                    (produced, defective, production_date, expiration_date, notes or None, target, batch_id),
+                    "production_date=%s, notes=%s, status=%s, version=version+1 WHERE id=%s",
+                    (produced, defective, production_date, notes or None, target, batch_id),
                 )
                 accepted = produced - defective
                 if target == "COMPLETED" and accepted:
                     db.cursor.execute(
                         "INSERT INTO shop_stock_lots (product_id, quantity, expiration_date, batch_id, created_at) "
                         "VALUES (%s,%s,%s,%s,UTC_TIMESTAMP())",
-                        (row["product_id"], accepted, expiration_date, batch_id),
+                        (row["product_id"], accepted, row["expiration_date"], batch_id),
                     )
-                    event(db.cursor, row["product_id"], db.cursor.lastrowid, "PRODUCTION", accepted, batch_id=batch_id)
+                    event(db.cursor, row["product_id"], db.cursor.lastrowid, "PRODUCTION", accepted,
+                          batch_id=batch_id, note="Completed production batch")
                 db.connection.commit()
         except ValueError as exc:
             flash(str(exc), "error")
@@ -206,7 +196,7 @@ def batch(batch_id):
         if not row:
             abort(404)
         db.cursor.execute(
-            "SELECT o.id, o.customer_name, i.quantity, i.prepared_quantity, "
+            "SELECT o.id, o.customer_name, i.quantity, "
             "o.estimated_delivery_date, o.scheduled_delivery_date FROM shop_production_batch_orders b "
             "JOIN shop_orders o ON o.id=b.order_id "
             "JOIN shop_order_items i ON i.order_id=o.id AND i.product_id=%s "

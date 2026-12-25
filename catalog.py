@@ -43,6 +43,7 @@ def init_catalog():
             CREATE TABLE IF NOT EXISTS catalog_products (
                 id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
                 name VARCHAR(150) NOT NULL,
+                sku VARCHAR(100) NULL,
                 category VARCHAR(100) NOT NULL,
                 description TEXT NOT NULL,
                 price DECIMAL(10, 2) NOT NULL,
@@ -50,6 +51,9 @@ def init_catalog():
                 available BOOLEAN NOT NULL DEFAULT TRUE
             ) ENGINE=InnoDB CHARACTER SET utf8mb4
         """)
+        db.cursor.execute("SHOW COLUMNS FROM catalog_products")
+        if "sku" not in {row["Field"] for row in db.cursor.fetchall()}:
+            db.cursor.execute("ALTER TABLE catalog_products ADD COLUMN sku VARCHAR(100) NULL")
         db.connection.commit()
     click.echo("Catalog table is ready.")
 
@@ -57,7 +61,7 @@ def init_catalog():
 def get_products():
     with database() as db:
         db.cursor.execute(
-            "SELECT id, name, category, description, price, image_url, available "
+            "SELECT id, name, sku, category, description, price, image_url, available "
             "FROM catalog_products ORDER BY category, name, id"
         )
         return db.cursor.fetchall()
@@ -66,7 +70,7 @@ def get_products():
 def get_product(product_id):
     with database() as db:
         db.cursor.execute(
-            "SELECT id, name, category, description, price, image_url, available "
+            "SELECT id, name, sku, category, description, price, image_url, available "
             "FROM catalog_products WHERE id = %s", (product_id,)
         )
         return db.cursor.fetchone()
@@ -114,17 +118,20 @@ def check_csrf():
 
 def product_from_form():
     name = request.form.get("name", "").strip()
+    sku = request.form.get("sku", "").strip()
     category = request.form.get("category", "").strip()
     description = request.form.get("description", "").strip()
     image_url = request.form.get("image_url", "").strip()
     raw_price = request.form.get("price", "").strip()
     product = {
-        "name": name, "category": category, "description": description,
+        "name": name, "sku": sku, "category": category, "description": description,
         "price": raw_price, "image_url": image_url,
         "available": "available" in request.form,
     }
     if not name or len(name) > 150 or not category or len(category) > 100:
         return product, "Name and category are required (150 and 100 characters maximum)."
+    if len(sku) > 100:
+        return product, "SKU must be at most 100 characters."
     if len(description.encode("utf-8")) > 65535:
         return product, "Description is too long."
     if image_url:
@@ -245,18 +252,18 @@ def edit(product_id=None):
                 product["image_url"] = url_for("catalog.uploaded_image", filename=filename)
             values = (
                 product["name"], product["category"], product["description"],
-                product["price"], product["image_url"], product["available"],
+                product["price"], product["image_url"], product["available"], product["sku"] or None,
             )
             with database() as db:
                 if product_id is None:
                     db.cursor.execute(
-                        "INSERT INTO catalog_products (name, category, description, price, image_url, available) "
-                        "VALUES (%s, %s, %s, %s, %s, %s)", values,
+                        "INSERT INTO catalog_products (name, category, description, price, image_url, available, sku) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s)", values,
                     )
                 else:
                     db.cursor.execute(
                         "UPDATE catalog_products SET name=%s, category=%s, description=%s, "
-                        "price=%s, image_url=%s, available=%s WHERE id=%s", values + (product_id,),
+                        "price=%s, image_url=%s, available=%s, sku=%s WHERE id=%s", values + (product_id,),
                     )
                 db.connection.commit()
             flash("Product saved.", "success")
@@ -270,12 +277,21 @@ def delete(product_id):
     check_csrf()
     with database() as db:
         db.cursor.execute(
+            "INSERT INTO shop_stock_archived_products (product_id, name) "
+            "SELECT p.id, p.name FROM catalog_products p WHERE p.id=%s "
+            "AND NOT EXISTS (SELECT 1 FROM shop_stock_archived_products a WHERE a.product_id=p.id) "
+            "AND (EXISTS (SELECT 1 FROM shop_stock_events e WHERE e.product_id=p.id) "
+            "OR EXISTS (SELECT 1 FROM shop_order_items i WHERE i.product_id=p.id))",
+            (product_id,),
+        )
+        db.cursor.execute(
             "DELETE FROM catalog_products WHERE id = %s "
             "AND NOT EXISTS (SELECT 1 FROM shop_stock_lots l WHERE l.product_id=catalog_products.id AND l.quantity>0) "
             "AND NOT EXISTS (SELECT 1 FROM shop_production_batches b WHERE b.product_id=catalog_products.id "
             "AND b.status IN ('PLANNED','IN_PROGRESS')) "
             "AND NOT EXISTS (SELECT 1 FROM shop_order_items i JOIN shop_orders o ON o.id=i.order_id "
-            "WHERE i.product_id=catalog_products.id AND o.status IN ('NEW','PREPARING','FULFILLED','DELIVERED'))", (product_id,),
+            "WHERE i.product_id=catalog_products.id AND o.status IN "
+            "('PENDING_REVIEW','IN_FULFILLMENT','READY_FOR_DELIVERY'))", (product_id,),
         )
         if not db.cursor.rowcount:
             db.cursor.execute("SELECT id FROM catalog_products WHERE id=%s", (product_id,))
