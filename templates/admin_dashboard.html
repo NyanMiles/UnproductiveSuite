@@ -1,18 +1,106 @@
 {% extends "catalog_base.html" %}
-{% block title %}Dashboard{% endblock %}
+{% block title %}Operations dashboard{% endblock %}
 {% block content %}
-<section class="admin-page">
-  <p class="eyebrow">ADMINISTRATION</p>
-  <h1>Dashboard<span class="accent">.</span></h1>
-  <div class="dashboard-grid">
-    <a href="{{ url_for('admin.orders', view='pending') }}"><strong>{{ counts.get('PENDING_REVIEW', 0) }}</strong><span>Pending review</span></a>
-    <a href="{{ url_for('admin.orders', view='drafts') }}"><strong>{{ counts.get('DRAFT', 0) }}</strong><span>Draft orders</span></a>
-    <a href="{{ url_for('production.backlog') }}"><strong>{{ production.units }}</strong><span>Units to produce</span></a>
-    <a href="{{ url_for('production.backlog') }}"><strong>{{ production.products }}</strong><span>Products requiring production</span></a>
-    <a href="{{ url_for('production.backlog') }}"><strong>{{ production.produced_today }}</strong><span>Units produced today (UTC)</span></a>
-    <a href="{{ url_for('fulfillment.index') }}"><strong>{{ counts.get('PENDING_REVIEW', 0) + counts.get('IN_FULFILLMENT', 0) + counts.get('READY_FOR_DELIVERY', 0) }}</strong><span>Active orders</span></a>
-    <a href="{{ url_for('catalog.admin') }}"><strong>{{ products }}</strong><span>Products</span></a>
-    <a href="{{ url_for('customers.admin_customers') }}"><strong>{{ customers }}</strong><span>Customers</span></a>
+{% macro order_link(order_id) -%}
+  <a href="{{ url_for('admin.order', order_id=order_id) }}">ORD-{{ '%08d'|format(order_id) }}</a>
+{%- endmacro %}
+<section class="admin-page operations-dashboard">
+  <p class="eyebrow">ADMINISTRATION / OPERATIONS</p>
+  <h1>Operations dashboard<span class="accent">.</span></h1>
+  <p class="intro">Your orders, inventory and production at a glance.</p>
+
+  <div class="operations-kpis">
+    <a href="{{ url_for('admin.orders', view='pending') }}"><span>Pending Review</span><strong>{{ counts.PENDING_REVIEW }}</strong><small>Awaiting approval →</small></a>
+    <a href="{{ url_for('fulfillment.index', view='list', status='IN_FULFILLMENT') }}"><span>In Fulfillment</span><strong>{{ counts.IN_FULFILLMENT }}</strong><small>Allocate stock →</small></a>
+    <a href="{{ url_for('fulfillment.index', view='list', status='READY_FOR_DELIVERY') }}"><span>Ready for Delivery</span><strong>{{ counts.READY_FOR_DELIVERY }}</strong><small>Prepare delivery →</small></a>
+    <a href="{{ url_for('production.backlog', view='required') }}"><span>Units to Produce</span><strong>{{ production.units }}</strong><small>View shortages →</small></a>
   </div>
+
+  <section class="operations-panel operations-pipeline" aria-labelledby="pipeline-heading">
+    <div class="operations-heading"><h2 id="pipeline-heading">Order pipeline</h2><span>{{ active|length }} active {{ 'order' if active|length == 1 else 'orders' }}</span></div>
+    {% if active %}
+      <div class="pipeline-bar" role="img" aria-label="Pending review {{ counts.PENDING_REVIEW }}, in fulfillment {{ counts.IN_FULFILLMENT }}, ready for delivery {{ counts.READY_FOR_DELIVERY }}">
+        <span class="pipeline-pending" style="width: {{ 100 * counts.PENDING_REVIEW / active|length }}%"></span>
+        <span class="pipeline-fulfillment" style="width: {{ 100 * counts.IN_FULFILLMENT / active|length }}%"></span>
+        <span class="pipeline-ready" style="width: {{ 100 * counts.READY_FOR_DELIVERY / active|length }}%"></span>
+      </div>
+    {% else %}<p class="operations-empty">No active orders.</p>{% endif %}
+    <div class="pipeline-legend">
+      <span><i class="pipeline-pending"></i>Pending Review <strong>{{ counts.PENDING_REVIEW }}</strong></span>
+      <span><i class="pipeline-fulfillment"></i>In Fulfillment <strong>{{ counts.IN_FULFILLMENT }}</strong></span>
+      <span><i class="pipeline-ready"></i>Ready for Delivery <strong>{{ counts.READY_FOR_DELIVERY }}</strong></span>
+    </div>
+  </section>
+
+  <section class="operations-panel" aria-labelledby="attention-heading">
+    <div class="operations-heading"><h2 id="attention-heading">Action required</h2><span>Review and act</span></div>
+    <div class="operations-alerts">
+      {% if counts.PENDING_REVIEW %}<a class="operations-alert" href="{{ url_for('admin.orders', view='pending') }}"><strong>{{ counts.PENDING_REVIEW }} awaiting approval</strong><span>Review pending orders →</span></a>{% endif %}
+      {% for order in alerts.overdue %}<a class="operations-alert is-warning" href="{{ url_for('admin.order', order_id=order.id) }}"><strong>Overdue · ORD-{{ '%08d'|format(order.id) }}</strong><span>{{ order.customer_name or order.account_name }} · {{ order.delivery_date }} →</span></a>{% endfor %}
+      {% for order in alerts.upcoming %}<a class="operations-alert is-warning" href="{{ url_for('admin.order', order_id=order.id) }}"><strong>Upcoming, not fully allocated · ORD-{{ '%08d'|format(order.id) }}</strong><span>{{ order.delivery_date }} · {{ order.remaining }} units remaining →</span></a>{% endfor %}
+      {% if counts.READY_FOR_DELIVERY %}<a class="operations-alert is-ready" href="{{ url_for('fulfillment.index', view='list', status='READY_FOR_DELIVERY') }}"><strong>{{ counts.READY_FOR_DELIVERY }} ready for delivery</strong><span>View ready orders →</span></a>{% endif %}
+      {% for order in alerts.unscheduled %}<a class="operations-alert" href="{{ url_for('admin.order', order_id=order.id) }}"><strong>Ready without scheduled date · ORD-{{ '%08d'|format(order.id) }}</strong><span>{{ order.customer_name or order.account_name }} →</span></a>{% endfor %}
+      {% for order in alerts.allocatable %}<a class="operations-alert" href="{{ url_for('admin.order', order_id=order.id) }}"><strong>Stock available to allocate · ORD-{{ '%08d'|format(order.id) }}</strong><span>Open fulfillment →</span></a>{% endfor %}
+      {% if not counts.PENDING_REVIEW and not counts.READY_FOR_DELIVERY and not alerts.overdue and not alerts.upcoming and not alerts.unscheduled and not alerts.allocatable %}
+        <p class="operations-empty">Nothing needs attention right now.</p>
+      {% endif %}
+    </div>
+  </section>
+
+  <section class="operations-panel" aria-labelledby="active-heading">
+    <div class="operations-heading"><h2 id="active-heading">Active fulfillment</h2><a href="{{ url_for('fulfillment.index', view='list') }}">View order workflow →</a></div>
+    <div class="operations-rows">
+      {% for order in active %}
+        <article class="operations-order">
+          <div class="operations-order-main">
+            <div><strong>{{ order_link(order.id) }}</strong><span>{{ order.customer_name or order.account_name }}</span></div>
+            <div><span class="operations-badge">{{ order.priority|capitalize }}</span><span>{{ order.status|replace('_', ' ')|title }}</span></div>
+            <div><span>Expected delivery</span><strong>{{ order.estimated_delivery_date or 'Not set' }}</strong></div>
+          </div>
+          <div class="operations-progress-label"><span>{{ order.allocated }} / {{ order.ordered }} allocated</span><strong>{{ order.progress }}%</strong></div>
+          <progress value="{{ order.allocated }}" max="{{ order.ordered if order.ordered else 1 }}" aria-label="Fulfillment progress for order {{ order.id }}">{{ order.progress }}%</progress>
+        </article>
+      {% else %}<p class="operations-empty">No active orders.</p>{% endfor %}
+    </div>
+  </section>
+
+  <div class="operations-columns">
+    <section class="operations-panel" aria-labelledby="deliveries-heading">
+      <div class="operations-heading"><h2 id="deliveries-heading">Upcoming deliveries</h2></div>
+      <p class="operations-hint">Scheduled date, or expected date when no delivery is scheduled. Dates use UTC.</p>
+      <div class="operations-rows">
+        {% for order in deliveries %}
+          <article class="operations-delivery {% if order.delivery_date < today or not order.ready %}needs-attention{% endif %}">
+            <div><strong>{{ order.delivery_date }}</strong> <span>{{ order.date_kind }}{% if order.delivery_date < today %} · Overdue{% endif %}</span></div>
+            <div>{{ order_link(order.id) }} · {{ order.customer_name or order.account_name }}</div>
+            <div><span>{{ order.allocated }} / {{ order.ordered }} · {{ order.progress }}%</span> <strong class="{% if order.ready %}ready-text{% else %}warning-text{% endif %}">{{ 'Ready' if order.ready else 'Not ready' }}</strong></div>
+          </article>
+        {% else %}<p class="operations-empty">No active orders with delivery dates.</p>{% endfor %}
+      </div>
+    </section>
+
+    <section class="operations-panel" aria-labelledby="production-heading">
+      <div class="operations-heading"><h2 id="production-heading">Production requirements</h2><a href="{{ url_for('production.backlog', view='required') }}">View Production Queue →</a></div>
+      <div class="operations-rows">
+        {% for group in shortages %}
+          <article class="operations-production">
+            <div><strong>{{ group.name }}</strong>{% if group.sku %} <span>· {{ group.sku }}</span>{% endif %}</div>
+            <div><strong>{{ group.required }} to produce</strong> · {{ group.orders|length }} affected {{ 'order' if group.orders|length == 1 else 'orders' }}</div>
+            <div>{% for order in group.orders %}{{ order_link(order.order_id) }}{% if not loop.last %}, {% endif %}{% endfor %}</div>
+            <span>Earliest expected: {{ group.earliest or 'Not set' }}</span>
+          </article>
+        {% else %}<p class="operations-empty">No production shortages.</p>{% endfor %}
+      </div>
+    </section>
+  </div>
+  <section class="operations-panel" aria-labelledby="quick-heading">
+    <div class="operations-heading"><h2 id="quick-heading">Quick actions</h2></div>
+    <div class="operations-actions">
+      <a href="{{ url_for('admin.edit_order') }}">Create Manual Order →</a>
+      <a href="{{ url_for('admin.orders', view='pending') }}">Review Pending Orders →</a>
+      <a href="{{ url_for('inventory.index') }}">Open Inventory →</a>
+      <a href="{{ url_for('production.backlog') }}">Open Production Queue →</a>
+    </div>
+  </section>
 </section>
 {% endblock %}

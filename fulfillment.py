@@ -132,6 +132,43 @@ def locked_order(cursor, order_id):
     return order
 
 
+def fulfillment_summary(items):
+    ordered = sum(item["ordered"] for item in items)
+    allocated = sum(item["allocated"] for item in items)
+    return {
+        "ordered": ordered, "allocated": allocated,
+        "remaining": sum(max(0, item["ordered"] - item["allocated"]) for item in items),
+        "progress": round(allocated * 100 / ordered, 1) if ordered else 0,
+    }
+
+
+def active_order_summaries(cursor):
+    cursor.execute(
+        "SELECT o.id, o.customer_name, c.name AS account_name, o.status, o.priority, o.created_at, "
+        "o.estimated_delivery_date, o.scheduled_delivery_date, i.product_id, i.quantity, "
+        "COALESCE((SELECT SUM(a.quantity) FROM shop_order_allocations a "
+        "JOIN shop_stock_lots l ON l.id=a.lot_id "
+        "WHERE a.order_id=o.id AND l.product_id=i.product_id),0) AS allocated "
+        "FROM shop_orders o JOIN shop_customers c ON c.id=o.customer_id "
+        "LEFT JOIN shop_order_items i ON i.order_id=o.id "
+        "WHERE o.status IN ('PENDING_REVIEW','IN_FULFILLMENT','READY_FOR_DELIVERY') "
+        "ORDER BY o.id, i.product_id"
+    )
+    orders = {}
+    for row in cursor.fetchall():
+        order = orders.setdefault(row["id"], {
+            key: row[key] for key in ("id", "customer_name", "account_name", "status", "priority",
+                                      "created_at", "estimated_delivery_date", "scheduled_delivery_date")
+        })
+        if "items" not in order:
+            order["items"] = []
+        if row["product_id"] is not None:
+            order["items"].append({"ordered": row["quantity"], "allocated": int(row["allocated"])})
+    for order in orders.values():
+        order.update(fulfillment_summary(order.pop("items")))
+    return list(orders.values())
+
+
 def fulfillment_state(cursor, order_id, status, lock_products=False):
     cursor.execute(
         "SELECT i.product_id, i.name, i.quantity, p.sku, p.image_url "
@@ -170,12 +207,8 @@ def fulfillment_state(cursor, order_id, status, lock_products=False):
             "remaining": max(0, ordered - allocated),
             "progress": round(allocated * 100 / ordered, 1) if ordered else 0,
         })
-    ordered = sum(item["ordered"] for item in result)
-    allocated = sum(item["allocated"] for item in result)
     return {
-        "status": status, "items": result, "ordered": ordered, "allocated": allocated,
-        "remaining": sum(item["remaining"] for item in result),
-        "progress": round(allocated * 100 / ordered, 1) if ordered else 0,
+        "status": status, "items": result, **fulfillment_summary(result),
         "historical_incomplete": status == "DELIVERED" and any(
             item["allocated"] != item["ordered"] for item in result
         ),

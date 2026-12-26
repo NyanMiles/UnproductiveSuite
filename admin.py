@@ -1,5 +1,5 @@
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 import click
@@ -59,18 +59,43 @@ def prevent_caching(response):
 @admin_bp.get("/dashboard")
 @admin_required
 def dashboard():
+    from fulfillment import active_order_summaries
     from production import queue_data
 
     with database() as db:
-        db.cursor.execute("SELECT status, COUNT(*) AS count FROM shop_orders GROUP BY status")
-        counts = {row["status"]: row["count"] for row in db.cursor.fetchall()}
-        db.cursor.execute("SELECT COUNT(*) AS count FROM catalog_products")
-        products = db.cursor.fetchone()["count"]
-        db.cursor.execute("SELECT COUNT(*) AS count FROM shop_customers")
-        customers = db.cursor.fetchone()["count"]
-        _, production_totals = queue_data(db.cursor)
+        active = active_order_summaries(db.cursor)
+        groups, production_totals = queue_data(db.cursor)
+    today = datetime.now(timezone.utc).date()
+    priority_rank = {"URGENT": 0, "HIGH": 1, "NORMAL": 2, "LOW": 3}
+    for order in active:
+        if order["priority"] not in priority_rank:
+            abort(409, description="An order has an invalid priority; correct it before viewing operations.")
+        raw_date = order["scheduled_delivery_date"] or order["estimated_delivery_date"]
+        order["delivery_date"] = parse_date(str(raw_date)) if raw_date else None
+        order["date_kind"] = "Scheduled" if order["scheduled_delivery_date"] else "Expected"
+        order["ready"] = (order["status"] == "READY_FOR_DELIVERY" and
+                          order["ordered"] > 0 and order["remaining"] == 0)
+    active.sort(key=lambda order: (
+        priority_rank[order["priority"]],
+        str(order["estimated_delivery_date"] or order["scheduled_delivery_date"] or "9999-12-31"),
+        str(order["created_at"] or "9999-12-31"), order["id"],
+    ))
+    counts = {status: sum(order["status"] == status for order in active) for status in (
+        "PENDING_REVIEW", "IN_FULFILLMENT", "READY_FOR_DELIVERY",
+    )}
+    dated = sorted((order for order in active if order["delivery_date"]),
+                   key=lambda order: (order["delivery_date"], str(order["created_at"] or ""), order["id"]))
+    allocatable_ids = {item["order_id"] for group in groups if group["available"] > 0 for item in group["orders"]}
+    alerts = {
+        "overdue": [order for order in dated if order["delivery_date"] < today],
+        "upcoming": [order for order in dated if today <= order["delivery_date"] <= today + timedelta(days=7)
+                     and order["remaining"] > 0],
+        "unscheduled": [order for order in active if order["ready"] and not order["scheduled_delivery_date"]],
+        "allocatable": [order for order in active if order["id"] in allocatable_ids],
+    }
     return render_template(
-        "admin_dashboard.html", counts=counts, products=products, customers=customers, production=production_totals,
+        "admin_dashboard.html", counts=counts, active=active, deliveries=dated, alerts=alerts,
+        shortages=[group for group in groups if group["required"] > 0], production=production_totals, today=today,
     )
 
 

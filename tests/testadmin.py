@@ -4,9 +4,11 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from flask import template_rendered
 from flask_app import app
 from testcart import SQLiteCursor
 from werkzeug.security import check_password_hash
@@ -285,13 +287,88 @@ class AdminTests(unittest.TestCase):
         self.create()
         self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="2", note="Opening")
         self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
-        self.assertIn(b"<strong>1</strong><span>Active orders</span>",
+        self.assertIn(b"<span>1 active order</span>",
                       self.client.get("/catalog/admin/dashboard").data)
         self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
         self.post("/catalog/admin/orders/1/status", expected_status="IN_FULFILLMENT", status="READY_FOR_DELIVERY")
         self.post("/catalog/admin/orders/1/status", expected_status="READY_FOR_DELIVERY",
                   status="DELIVERED", actual_delivery_date="2027-01-01")
         self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("DELIVERED",)])
+
+    def test_operations_dashboard_tracks_orders_stock_production_and_delivery(self):
+        today = datetime.now(timezone.utc).date()
+        for quantity in ("2", "3", "2", "1", "1", "4"):
+            self.create(qty=quantity)
+        self.create(action="DRAFT", qty="8")
+        for order_id in (2, 3, 4, 5, 6):
+            self.post(f"/catalog/admin/orders/{order_id}/status", expected_status="PENDING_REVIEW",
+                      status="IN_FULFILLMENT")
+        self.post("/catalog/admin/orders/6/status", expected_status="IN_FULFILLMENT",
+                  status="CANCELLED", reason="Cancelled")
+        self.execute(f"UPDATE shop_orders SET priority='URGENT', estimated_delivery_date='{today + timedelta(days=2)}' WHERE id=2")
+        self.execute(f"UPDATE shop_orders SET priority='HIGH', estimated_delivery_date='{today - timedelta(days=1)}' WHERE id=3")
+        self.execute(f"UPDATE shop_orders SET priority='LOW', estimated_delivery_date='{today + timedelta(days=10)}' WHERE id=4")
+        self.execute(f"UPDATE shop_orders SET estimated_delivery_date='{today - timedelta(days=5)}', "
+                     f"scheduled_delivery_date='{today + timedelta(days=3)}' WHERE id=5")
+
+        def dashboard():
+            captured = []
+
+            def receive(sender, template, context, **extra):
+                if template.name == "admin_dashboard.html":
+                    captured.append(context)
+
+            with template_rendered.connected_to(receive, app):
+                response = self.client.get("/catalog/admin/dashboard")
+            self.assertEqual(response.status_code, 200)
+            return captured[0], response.data
+
+        context, _ = dashboard()
+        self.assertEqual(context["production"]["units"], 7)
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="5", note="Opening")
+        for order_id in (4, 5, 2):
+            self.post(f"/catalog/admin/fulfillment/{order_id}/items/7/allocation",
+                      delta="1", expected_quantity="0")
+        context, html = dashboard()
+        self.assertEqual(context["counts"], {"PENDING_REVIEW": 1, "IN_FULFILLMENT": 2, "READY_FOR_DELIVERY": 2})
+        self.assertEqual([order["id"] for order in context["active"]], [2, 3, 5, 1, 4])
+        self.assertEqual([order["id"] for order in context["deliveries"]], [3, 2, 5, 4])
+        self.assertEqual([order["id"] for order in context["alerts"]["overdue"]], [3])
+        self.assertEqual([order["id"] for order in context["alerts"]["upcoming"]], [2])
+        self.assertEqual([order["id"] for order in context["alerts"]["unscheduled"]], [4])
+        self.assertEqual({order["id"] for order in context["alerts"]["allocatable"]}, {2, 3})
+        self.assertEqual(context["production"]["units"], 2)
+        self.assertEqual((context["shortages"][0]["required"], len(context["shortages"][0]["orders"])), (2, 2))
+        order_two = next(order for order in context["active"] if order["id"] == 2)
+        self.assertEqual((order_two["allocated"], order_two["ordered"], order_two["progress"]), (1, 3, 33.3))
+        for expected in (
+            b'href="/catalog/admin/orders?view=pending"',
+            b'href="/catalog/admin/fulfillment/?view=list&amp;status=IN_FULFILLMENT"',
+            b'href="/catalog/admin/fulfillment/?view=list&amp;status=READY_FOR_DELIVERY"',
+            b'href="/catalog/admin/production/?view=required"', b'href="/catalog/admin/stock/"',
+            b'href="/catalog/admin/orders/new"', b'href="/catalog/admin/orders/2"',
+            b"2 to produce", b"2 affected orders", b"1 / 3 allocated", b"33.3%",
+        ):
+            self.assertIn(expected, html)
+        self.assertNotIn(b"ORD-00000006", html)
+        self.assertNotIn(b"ORD-00000007", html)
+
+        self.post("/catalog/admin/production/7/register", quantity="2", notes="")
+        context, _ = dashboard()
+        self.assertEqual(context["production"]["units"], 0)
+        self.assertEqual(context["shortages"], [])
+        self.post("/catalog/admin/fulfillment/2/allocate-all")
+        self.post("/catalog/admin/fulfillment/3/allocate-all")
+        context, _ = dashboard()
+        self.assertEqual(context["counts"]["READY_FOR_DELIVERY"], 4)
+        self.assertEqual(context["alerts"]["allocatable"], [])
+        self.post("/catalog/admin/fulfillment/2/deliver", actual_delivery_date=today.isoformat())
+        self.post("/catalog/admin/orders/3/status", expected_status="READY_FOR_DELIVERY",
+                  status="CANCELLED", reason="Cancelled")
+        context, html = dashboard()
+        self.assertEqual(context["counts"], {"PENDING_REVIEW": 1, "IN_FULFILLMENT": 0, "READY_FOR_DELIVERY": 2})
+        self.assertNotIn(b"ORD-00000002", html)
+        self.assertNotIn(b"ORD-00000003", html)
 
     def test_confirmed_order_can_be_cancelled_with_recorded_reason(self):
         self.create()
@@ -905,8 +982,8 @@ class AdminTests(unittest.TestCase):
         self.assertNotIn(b'data-product-id="7"', self.client.get("/catalog/admin/production/").data)
         self.assertIn(b'data-product-id="7"', self.client.get("/catalog/admin/production/?view=all").data)
         dashboard = self.client.get("/catalog/admin/dashboard").data
-        self.assertIn(b"<strong>0</strong><span>Units to produce</span>", dashboard)
-        self.assertIn(b"<strong>6</strong><span>Units produced today (UTC)</span>", dashboard)
+        self.assertIn(b"<span>Units to Produce</span><strong>0</strong>", dashboard)
+        self.assertIn(b"No production shortages.", dashboard)
         for invalid in ("0", "-1", "1.5", "4294967296", "4294967295"):
             self.post("/catalog/admin/production/7/register", quantity=invalid)
         self.assertEqual(self.rows("SELECT SUM(quantity) FROM shop_stock_lots"), [(8,)])
