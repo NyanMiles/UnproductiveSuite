@@ -366,6 +366,52 @@ def parse_price(raw):
     return value.quantize(Decimal("0.01"))
 
 
+@admin_bp.post("/orders/<int:order_id>/items/<int:product_id>/price")
+@admin_required
+def set_item_price(order_id, product_id):
+    check_csrf()
+    try:
+        price = parse_price(request.form.get("unit_price", ""))
+        expected_price = parse_price(request.form.get("expected_price", ""))
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("admin.order", order_id=order_id))
+    with database() as db:
+        db.cursor.execute("SELECT status, draft_version FROM shop_orders WHERE id=%s FOR UPDATE", (order_id,))
+        order = db.cursor.fetchone()
+        if not order:
+            abort(404)
+        db.cursor.execute(
+            "SELECT product_id, quantity, unit_price FROM shop_order_items WHERE order_id=%s",
+            (order_id,),
+        )
+        items = db.cursor.fetchall()
+        item = next((item for item in items if item["product_id"] == product_id), None)
+        if item is None:
+            abort(404)
+        if item["unit_price"] != expected_price:
+            flash("The product price changed. Review it before trying again.", "error")
+            return redirect(url_for("admin.order", order_id=order_id))
+        if order["status"] == "DRAFT" and order["draft_version"] >= 18446744073709551615:
+            abort(409, description="This draft cannot be updated because its version limit was reached.")
+        total = order_total([
+            {"quantity": row["quantity"], "price": price if row["product_id"] == product_id else row["unit_price"]}
+            for row in items
+        ])
+        db.cursor.execute(
+            "UPDATE shop_order_items SET unit_price=%s WHERE order_id=%s AND product_id=%s",
+            (price, order_id, product_id),
+        )
+        if order["status"] == "DRAFT":
+            db.cursor.execute("UPDATE shop_orders SET total=%s, draft_version=draft_version+1 WHERE id=%s",
+                              (total, order_id))
+        else:
+            db.cursor.execute("UPDATE shop_orders SET total=%s WHERE id=%s", (total, order_id))
+        db.connection.commit()
+    flash("Order product price updated.", "success")
+    return redirect(url_for("admin.order", order_id=order_id))
+
+
 def save_order(order_id, token, customer_data, quantities, comments, action, reviewed_products, draft_version, details):
     if action not in ("DRAFT", "PENDING_REVIEW"):
         raise ValueError("Choose whether to save a draft or create an order.")

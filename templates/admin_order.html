@@ -47,6 +47,21 @@
   </div>
   {% endif %}
   <p class="cart-total">Total: {{ order.currency }} ${{ order.total }}</p>
+  {% if items %}
+    <details>
+      <summary>Edit product prices</summary>
+      <p class="intro">Changes apply only to this order. The order total is recalculated; catalog prices, stock, and payment status are unchanged.</p>
+      {% for item in items %}
+        <form method="post" action="{{ url_for('admin.set_item_price', order_id=order.id, product_id=item.product_id) }}" class="editor-form narrow-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input type="hidden" name="expected_price" value="{{ item.unit_price }}">
+          <label for="item-price-{{ item.product_id }}">{{ item.name }} unit price ({{ order.currency }})</label>
+          <input id="item-price-{{ item.product_id }}" name="unit_price" type="number" min="0" max="99999999.99" step="0.01" value="{{ item.unit_price }}" required>
+          <button class="button" type="submit">Update price</button>
+        </form>
+      {% endfor %}
+    </details>
+  {% endif %}
   {% if order.status == 'DRAFT' and order.created_by == 'ADMIN' %}
     <p><a class="button" href="{{ url_for('admin.edit_order', order_id=order.id) }}">Edit draft</a></p>
   {% endif %}

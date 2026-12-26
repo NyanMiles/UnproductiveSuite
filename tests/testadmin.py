@@ -186,7 +186,8 @@ class AdminTests(unittest.TestCase):
         for path in (
             "/catalog/admin/orders/new", "/catalog/admin/orders/1/edit",
             "/catalog/admin/orders/1/status", "/catalog/admin/orders/1/notes",
-            "/catalog/admin/orders/1/delivery-date", "/catalog/admin/inventory/7",
+            "/catalog/admin/orders/1/delivery-date", "/catalog/admin/orders/1/items/7/price",
+            "/catalog/admin/inventory/7",
             "/catalog/admin/customers", "/catalog/admin/7/delete",
         ):
             self.assertEqual(client.post(path).status_code, 302, path)
@@ -214,13 +215,52 @@ class AdminTests(unittest.TestCase):
     def test_mutations_require_csrf(self):
         for path in ("/catalog/admin/orders/new", "/catalog/admin/orders/1/edit",
                      "/catalog/admin/orders/1/status", "/catalog/admin/orders/1/notes",
-                     "/catalog/admin/orders/1/delivery-date", "/catalog/admin/inventory/7",
+                     "/catalog/admin/orders/1/delivery-date", "/catalog/admin/orders/1/items/7/price",
+                     "/catalog/admin/inventory/7",
                      "/catalog/admin/fulfillment/1/status", "/catalog/admin/fulfillment/1/items/7",
                      "/catalog/admin/fulfillment/1/priority", "/catalog/admin/fulfillment/1/payment",
                      "/catalog/admin/fulfillment/1/delivery"):
             self.assertEqual(self.client.post(path).status_code, 400, path)
         self.assertEqual(self.rows("SELECT * FROM shop_orders"), [])
         self.assertEqual(self.rows("SELECT * FROM shop_inventory"), [])
+
+    def test_order_detail_price_edit_updates_only_order_and_customer_totals(self):
+        data = self.form()
+        data.update(customer_id="1", qty_7="2", qty_8="2", action="PENDING_REVIEW")
+        self.post("/catalog/admin/orders/new", **data)
+        page = self.client.get("/catalog/admin/orders/1")
+        self.assertIn(b'/catalog/admin/orders/1/items/7/price', page.data)
+        self.post("/catalog/admin/orders/1/items/7/price", unit_price="4.25", expected_price="12.50")
+        self.assertEqual(self.rows("SELECT product_id, unit_price FROM shop_order_items ORDER BY product_id"),
+                         [(7, "4.25"), (8, "3.25")])
+        self.assertEqual(self.rows("SELECT total FROM shop_orders"), [("15.00",)])
+        self.assertEqual(self.rows("SELECT price FROM catalog_products WHERE id=7"), [("12.50",)])
+        self.assertIn(b"MXN $15.00", self.make_client(is_admin=False).get("/catalog/orders/1").data)
+        self.assertIn(b"MXN $15.00", self.client.get("/catalog/admin/orders/1").data)
+
+    def test_order_price_edit_rejects_invalid_stale_and_missing_items(self):
+        self.create()
+        path = "/catalog/admin/orders/1/items/7/price"
+        for value in ("-1", "1.001", "NaN", "100000000.00", ""):
+            response = self.post(path, unit_price=value, expected_price="12.50")
+            self.assertEqual(response.status_code, 302)
+            self.assertEqual(self.rows("SELECT total FROM shop_orders"), [("25.00",)])
+        self.post(path, unit_price="0", expected_price="12.50")
+        response = self.post(path, unit_price="5", expected_price="12.50")
+        self.assertIn(b"changed", self.client.get(response.location).data)
+        self.assertEqual(self.rows("SELECT total FROM shop_orders"), [("0.00",)])
+        self.assertEqual(self.post("/catalog/admin/orders/1/items/8/price",
+                                   unit_price="1", expected_price="3.25").status_code, 404)
+        self.assertEqual(self.post("/catalog/admin/orders/99/items/7/price",
+                                   unit_price="1", expected_price="12.50").status_code, 404)
+
+    def test_price_edit_invalidates_open_draft_form(self):
+        self.create(action="DRAFT")
+        draft = self.form("/catalog/admin/orders/1/edit")
+        self.post("/catalog/admin/orders/1/items/7/price", unit_price="7.00", expected_price="12.50")
+        draft.update(customer_id="1", qty_7="2", qty_8="0", action="DRAFT")
+        self.assertEqual(self.post("/catalog/admin/orders/1/edit", **draft).status_code, 409)
+        self.assertEqual(self.rows("SELECT total, draft_version FROM shop_orders"), [("14.00", 1)])
 
     def test_draft_edit_submit_and_customer_draft_privacy(self):
         response, _ = self.create(action="DRAFT", comments="Initial")
@@ -279,6 +319,10 @@ class AdminTests(unittest.TestCase):
             self.assertIn(expected, detail.data)
         self.assertNotIn(b"Fulfillment status", detail.data)
         self.assertNotIn(b"Order review and status", detail.data)
+        self.post("/catalog/admin/orders/1/items/7/price", unit_price="6.50", expected_price="12.50")
+        self.assertEqual(self.rows("SELECT total, status, payment_status FROM shop_orders"),
+                         [("13.00", "PENDING_REVIEW", "UNPAID")])
+        self.assertIn(b"MXN $13.00", client.get("/catalog/orders/1").data)
         self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
         self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
         self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("IN_FULFILLMENT",)])
