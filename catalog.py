@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import io
 import os
@@ -97,9 +98,18 @@ def csrf_token():
     return session["csrf_token"]
 
 
+def catalog_stylesheet_url():
+    static_folder = current_app.static_folder
+    if not static_folder:
+        raise RuntimeError("The static folder is not configured.")
+    with open(os.path.join(static_folder, "catalog.css"), "rb") as stylesheet:
+        version = hashlib.sha256(stylesheet.read()).hexdigest()[:16]
+    return url_for("static", filename="catalog.css", v=version)
+
+
 @catalog_bp.app_context_processor
 def inject_csrf_token():
-    return {"csrf_token": csrf_token}
+    return {"csrf_token": csrf_token, "catalog_stylesheet_url": catalog_stylesheet_url}
 
 
 @catalog_bp.after_request

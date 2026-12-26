@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Print orders</title><link rel="stylesheet" href="{{ url_for('static', filename='catalog.css') }}"></head>
+<head><meta charset="utf-8"><title>Print orders</title><link rel="stylesheet" href="{{ catalog_stylesheet_url() }}"></head>
 <body>
 <button class="button print-button" type="button" onclick="window.print()">Print</button>
 {% for order in orders %}

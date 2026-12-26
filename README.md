@@ -12,7 +12,7 @@ The public catalog is at `/catalog/`; the editor is at `/catalog/admin`. Signed-
 
 In the editor, upload a JPEG, PNG, or WebP image (up to 5 MB and 16 megapixels), or enter a public HTTP(S) image URL. A new upload replaces the URL; clearing the URL removes the image from the product. Uploads are public and are stored on disk, not in MySQL. By default they are stored in the app's `instance/catalog_uploads` directory. On PythonAnywhere, set `CATALOG_UPLOAD_DIR` in `.env` to a persistent absolute directory, for example `/home/yourusername/catalog_uploads`, and ensure the web app can write to it. Back up this directory along with the database; it must persist across deployments and be shared by all app workers. Files are not automatically deleted when products are edited or deleted, so remove unused images manually if needed.
 
-After updating an existing deployment, install the updated requirements and reload the PythonAnywhere web app. No database migration is needed for uploads.
+After updating an existing deployment, install the updated requirements and reload the PythonAnywhere web app. The catalog stylesheet URL changes with its content so browsers fetch updated styles after deployment. No database migration is needed for uploads.
 
 For production, serve the app over HTTPS behind a production WSGI server and set `ENVIRONMENT=production` so session cookies are marked secure. Protect the admin login with rate limiting at the reverse proxy; the application does not provide distributed login throttling. Do not expose the Flask development server to the internet. Database connection and query failures are reported as server errors rather than an empty catalog.
 

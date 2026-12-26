@@ -1,11 +1,14 @@
 import io
 import os
+import re
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from decimal import Decimal
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from flask import render_template
 from PIL import Image
 
 from flask_app import app
@@ -37,6 +40,30 @@ class CatalogTests(unittest.TestCase):
         response = self.client.get("/")
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.headers["Location"], "/catalog/")
+
+    def test_stylesheet_url_changes_with_content_for_catalog_and_print(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(app, "_static_folder", directory):
+            css = Path(directory) / "catalog.css"
+            css.write_text(".first { color: red; }", encoding="utf-8")
+
+            def stylesheet_url():
+                html = self.client.get("/catalog/admin/login").data
+                match = re.search(rb'href="(/static/catalog\.css\?v=[0-9a-f]+)"', html)
+                self.assertIsNotNone(match)
+                return match.group(1).decode()
+
+            first = stylesheet_url()
+            self.assertEqual(first, stylesheet_url())
+            with closing(self.client.get(first)) as response:
+                self.assertEqual(response.data, css.read_bytes())
+            with app.test_request_context():
+                printed = render_template("fulfillment_print.html", orders=[], items=[])
+            self.assertIn(f'href="{first}"', printed)
+            css.write_text(".second { color: blue; }", encoding="utf-8")
+            second = stylesheet_url()
+            self.assertNotEqual(first, second)
+            with closing(self.client.get(second)) as response:
+                self.assertEqual(response.data, css.read_bytes())
 
     def test_public_catalog_filters_and_renders_products(self):
         other = dict(PRODUCT, id=8, name="Pin", category="Accessories")
