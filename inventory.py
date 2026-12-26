@@ -368,6 +368,8 @@ def index():
         products.extend(db.cursor.fetchall())
         for product in products:
             lots = lot_rows(db.cursor, product["id"])
+            if any(lot["reserved"] > lot["quantity"] for lot in lots):
+                abort(409, description="Inventory or allocation data needs reconciliation.")
             product["on_hand"] = sum(lot["quantity"] for lot in lots)
             product["allocated"] = sum(lot["reserved"] for lot in lots)
             product["available_stock"] = product["on_hand"] - product["allocated"]
@@ -395,6 +397,8 @@ def adjust(product_id):
         with database() as db:
             lock_product(db.cursor, product_id)
             lots = lot_rows(db.cursor, product_id)
+            if any(lot["reserved"] > lot["quantity"] for lot in lots):
+                raise ValueError("Inventory or allocation data needs reconciliation.")
             on_hand = sum(lot["quantity"] for lot in lots)
             delta = quantity if action == "ADD" else quantity - on_hand if action == "ADJUST" else -quantity
             if on_hand + delta > MAX_QUANTITY:

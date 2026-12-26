@@ -252,12 +252,18 @@ def batch(batch_id):
                 if version == 4294967295:
                     raise ValueError("Batch version limit reached.")
                 lock_product(db.cursor, row["product_id"])
+                accepted = produced - defective
+                if target == "COMPLETED" and accepted:
+                    lots = lot_rows(db.cursor, row["product_id"])
+                    if any(lot["reserved"] > lot["quantity"] for lot in lots):
+                        raise ValueError("Inventory or allocation data needs reconciliation.")
+                    if sum(lot["quantity"] for lot in lots) + accepted > MAX_QUANTITY:
+                        raise ValueError("On-hand stock exceeds the supported quantity.")
                 db.cursor.execute(
                     "UPDATE shop_production_batches SET produced_quantity=%s, defective_quantity=%s, "
                     "production_date=%s, notes=%s, status=%s, version=version+1 WHERE id=%s",
                     (produced, defective, production_date, notes or None, target, batch_id),
                 )
-                accepted = produced - defective
                 if target == "COMPLETED" and accepted:
                     db.cursor.execute(
                         "INSERT INTO shop_stock_lots (product_id, quantity, expiration_date, batch_id, created_at) "

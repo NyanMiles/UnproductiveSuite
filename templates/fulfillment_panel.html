@@ -13,8 +13,9 @@
       <span><strong id="total-remaining">{{ state.remaining }}</strong> Remaining</span>
     </div>
   </div>
-  <p class="intro" id="fulfillment-readonly" role="status" {% if order.status in active_states %}hidden{% endif %}>
-    {% if order.status == 'DELIVERED' %}Delivered orders are read-only; their allocated stock has already been deducted.
+  <p class="intro" id="fulfillment-readonly" role="status" {% if order.status in ('IN_FULFILLMENT', 'READY_FOR_DELIVERY') %}hidden{% endif %}>
+    {% if order.status == 'PENDING_REVIEW' %}Approve this order before allocating stock. Existing allocations can be released.
+    {% elif order.status == 'DELIVERED' %}Delivered orders are read-only; their allocated stock has already been deducted.
     {% elif order.status == 'CANCELLED' %}Cancelled orders are read-only; their allocations have been released.{% endif %}
   </p>
   <p class="cart-warning" id="historical-warning" {% if not state.historical_incomplete %}hidden{% endif %}>Delivery history is incomplete; displayed quantities reflect recorded stock movements only.</p>
@@ -47,7 +48,7 @@
           <strong data-field="allocated">{{ item.allocated }} / {{ item.ordered }}</strong>
           <button type="button" data-action="allocate" aria-label="Allocate one {{ item.name }}" disabled>+</button>
         </div>
-        <p class="cart-warning" data-field="production" {% if item.remaining <= item.available or order.status not in active_states %}hidden{% endif %}>Additional production is required to fulfill this item.</p>
+        <p class="cart-warning" data-field="production" {% if item.remaining <= item.available or order.status not in ('IN_FULFILLMENT', 'READY_FOR_DELIVERY') %}hidden{% endif %}>Additional production is required to fulfill this item.</p>
       </article>
     {% else %}<p>No products in this order.</p>{% endfor %}
   </div>

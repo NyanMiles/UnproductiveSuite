@@ -38,10 +38,11 @@
       {% if counts.PENDING_REVIEW %}<a class="operations-alert" href="{{ url_for('admin.orders', view='pending') }}"><strong>{{ counts.PENDING_REVIEW }} awaiting approval</strong><span>Review pending orders →</span></a>{% endif %}
       {% for order in alerts.overdue %}<a class="operations-alert is-warning" href="{{ url_for('admin.order', order_id=order.id) }}"><strong>Overdue · ORD-{{ '%08d'|format(order.id) }}</strong><span>{{ order.customer_name or order.account_name }} · {{ order.delivery_date }} →</span></a>{% endfor %}
       {% for order in alerts.upcoming %}<a class="operations-alert is-warning" href="{{ url_for('admin.order', order_id=order.id) }}"><strong>Upcoming, not fully allocated · ORD-{{ '%08d'|format(order.id) }}</strong><span>{{ order.delivery_date }} · {{ order.remaining }} units remaining →</span></a>{% endfor %}
+      {% for order in alerts.reconciliation %}<a class="operations-alert is-warning" href="{{ url_for('admin.order', order_id=order.id) }}"><strong>Ready status needs reconciliation · ORD-{{ '%08d'|format(order.id) }}</strong><span>Review allocations before delivery →</span></a>{% endfor %}
       {% if counts.READY_FOR_DELIVERY %}<a class="operations-alert is-ready" href="{{ url_for('fulfillment.index', view='list', status='READY_FOR_DELIVERY') }}"><strong>{{ counts.READY_FOR_DELIVERY }} ready for delivery</strong><span>View ready orders →</span></a>{% endif %}
       {% for order in alerts.unscheduled %}<a class="operations-alert" href="{{ url_for('admin.order', order_id=order.id) }}"><strong>Ready without scheduled date · ORD-{{ '%08d'|format(order.id) }}</strong><span>{{ order.customer_name or order.account_name }} →</span></a>{% endfor %}
       {% for order in alerts.allocatable %}<a class="operations-alert" href="{{ url_for('admin.order', order_id=order.id) }}"><strong>Stock available to allocate · ORD-{{ '%08d'|format(order.id) }}</strong><span>Open fulfillment →</span></a>{% endfor %}
-      {% if not counts.PENDING_REVIEW and not counts.READY_FOR_DELIVERY and not alerts.overdue and not alerts.upcoming and not alerts.unscheduled and not alerts.allocatable %}
+      {% if not counts.PENDING_REVIEW and not counts.READY_FOR_DELIVERY and not alerts.overdue and not alerts.upcoming and not alerts.reconciliation and not alerts.unscheduled and not alerts.allocatable %}
         <p class="operations-empty">Nothing needs attention right now.</p>
       {% endif %}
     </div>

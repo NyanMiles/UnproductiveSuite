@@ -28,16 +28,21 @@
 
   function render() {
     const editable = active.includes(state.status);
-    const canAllocate = editable && !state.reconciliation_required && !needsRefresh;
+    const canRelease = editable && !state.reconciliation_required && !needsRefresh;
+    const canAllocate = canRelease && state.status !== "PENDING_REVIEW";
     document.getElementById("fulfillment-status").textContent = label(state.status);
     document.getElementById("fulfillment-progress-text").textContent = `${state.progress}%`;
-    document.getElementById("fulfillment-progress").value = state.progress;
+    const progress = document.getElementById("fulfillment-progress");
+    progress.value = state.progress;
+    progress.textContent = `${state.progress}%`;
     for (const name of ["ordered", "allocated", "remaining"]) {
       document.getElementById(`total-${name}`).textContent = state[name];
     }
     const readonly = document.getElementById("fulfillment-readonly");
-    readonly.hidden = editable;
-    if (state.status === "DELIVERED") {
+    readonly.hidden = editable && state.status !== "PENDING_REVIEW";
+    if (state.status === "PENDING_REVIEW") {
+      readonly.textContent = "Approve this order before allocating stock. Existing allocations can be released.";
+    } else if (state.status === "DELIVERED") {
       readonly.textContent = "Delivered orders are read-only; their allocated stock has already been deducted.";
     } else if (state.status === "CANCELLED") {
       readonly.textContent = "Cancelled orders are read-only; their allocations have been released.";
@@ -51,9 +56,10 @@
       for (const name of ["ordered", "available", "remaining"]) field(name).textContent = item[name];
       field("allocated").textContent = `${item.allocated} / ${item.ordered}`;
       field("progress").value = item.progress;
+      field("progress").textContent = `${item.progress}%`;
       field("complete").hidden = item.allocated !== item.ordered;
-      field("production").hidden = !editable || item.remaining <= item.available;
-      card.querySelector('[data-action="release"]').disabled = busy || !canAllocate || item.allocated === 0;
+      field("production").hidden = !canAllocate || item.remaining <= item.available;
+      card.querySelector('[data-action="release"]').disabled = busy || !canRelease || item.allocated === 0;
       card.querySelector('[data-action="allocate"]').disabled = busy || !canAllocate || item.remaining === 0 || item.available <= 0;
     }
     bulk.disabled = busy || !canAllocate || !state.items.some(item => item.remaining > 0 && item.available > 0);
@@ -133,13 +139,13 @@
         requestState(card.dataset.allocationUrl, body);
       });
     }
-    if (statusForm) {
-      statusSelect.addEventListener("change", updateManualDeliveryFields);
-      statusForm.addEventListener("submit", event => {
-        if (statusSelect.value === "DELIVERED" &&
-            !window.confirm("Mark this order as delivered and deduct the allocated stock?")) event.preventDefault();
-      });
-    }
+  }
+  if (statusForm) {
+    statusSelect.addEventListener("change", updateManualDeliveryFields);
+    statusForm.addEventListener("submit", event => {
+      if (statusSelect.value === "DELIVERED" &&
+          !window.confirm("Mark this order as delivered and deduct the allocated stock?")) event.preventDefault();
+    });
   }
   bulk.addEventListener("click", () => { if (!busy) requestState(root.dataset.bulkUrl, form()); });
   refresh.addEventListener("click", () => { if (!busy) requestState(root.dataset.stateUrl); });

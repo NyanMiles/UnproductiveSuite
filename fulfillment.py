@@ -280,6 +280,8 @@ def update_allocations(order_id, product_id=None):
             row = locked_order(db.cursor, order_id)
             if row["status"] not in ACTIVE_STATES:
                 raise ValueError("Fulfillment is read-only for this order.")
+            if row["status"] == "PENDING_REVIEW" and delta != -1:
+                raise ValueError("Approve this order before allocating stock.")
             state, details = fulfillment_state(db.cursor, order_id, row["status"], lock_products=True)
             if not state["items"]:
                 raise ValueError("An order must contain items before it can be fulfilled.")
@@ -300,7 +302,9 @@ def update_allocations(order_id, product_id=None):
                     amount = min(item["remaining"], item["available"])
                 change_allocation(db.cursor, order_id, item["product_id"], amount, lots, allocations)
             state, _ = fulfillment_state(db.cursor, order_id, row["status"])
-            target = "READY_FOR_DELIVERY" if state["remaining"] == 0 else "IN_FULFILLMENT"
+            target = row["status"] if row["status"] == "PENDING_REVIEW" else (
+                "READY_FOR_DELIVERY" if state["remaining"] == 0 else "IN_FULFILLMENT"
+            )
             if target != row["status"]:
                 db.cursor.execute("UPDATE shop_orders SET status=%s WHERE id=%s", (target, order_id))
                 record_status(db.cursor, order_id, row["status"], target, "ADMIN")

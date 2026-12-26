@@ -283,6 +283,52 @@ class AdminTests(unittest.TestCase):
         self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
         self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("IN_FULFILLMENT",)])
 
+    def test_customer_and_manual_orders_complete_production_and_delivery_workflow(self):
+        customer = self.make_client(is_admin=False)
+        self.post("/catalog/cart/add/7", client=customer, quantity="3")
+        checkout = customer.get("/catalog/checkout")
+        token = re.search(rb'name="checkout_token" value="([^"]+)"', checkout.data).group(1).decode()
+        self.post("/catalog/checkout", client=customer, checkout_token=token)
+        self.create(qty="3")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="2", note="Opening")
+        self.assertEqual(self.rows("SELECT status, source FROM shop_orders ORDER BY id"),
+                         [("PENDING_REVIEW", "WEBSITE"), ("PENDING_REVIEW", "OTHER")])
+        self.assertNotIn(b'data-product-id="7"', self.client.get("/catalog/admin/production/").data)
+        for order_id in (1, 2):
+            self.post(f"/catalog/admin/orders/{order_id}/status", expected_status="PENDING_REVIEW",
+                      status="IN_FULFILLMENT")
+            allocation = self.post(f"/catalog/admin/fulfillment/{order_id}/items/7/allocation",
+                                   delta="1", expected_quantity="0")
+            self.assertEqual(allocation.status_code, 200)
+        queue = self.client.get("/catalog/admin/production/").data
+        self.assertIn(b"Pending Demand <strong>4</strong>", queue)
+        self.assertIn(b"Available Stock <strong>0</strong>", queue)
+        self.assertIn(b"To Produce <strong>4</strong>", queue)
+        self.assertEqual(self.rows("SELECT SUM(quantity) FROM shop_stock_lots"), [(2,)])
+        self.post("/catalog/admin/production/7/register", quantity="2", notes="First prints")
+        self.assertEqual(self.rows("SELECT SUM(quantity) FROM shop_stock_lots"), [(4,)])
+        self.assertIn(b"To Produce <strong>2</strong>", self.client.get("/catalog/admin/production/").data)
+        self.assertEqual(self.post("/catalog/admin/fulfillment/1/allocate-all").get_json()["status"],
+                         "READY_FOR_DELIVERY")
+        self.post("/catalog/admin/production/7/register", quantity="2", notes="Remaining prints")
+        self.assertEqual(self.post("/catalog/admin/fulfillment/2/allocate-all").get_json()["status"],
+                         "READY_FOR_DELIVERY")
+        self.assertIn(b"<span>Ready for Delivery</span><strong>2</strong>",
+                      self.client.get("/catalog/admin/dashboard").data)
+        for order_id in (1, 1, 2):
+            delivered = self.post(f"/catalog/admin/fulfillment/{order_id}/deliver",
+                                  actual_delivery_date="2027-01-01")
+            self.assertEqual(delivered.status_code, 200)
+        self.assertEqual(self.rows("SELECT SUM(quantity) FROM shop_stock_lots"), [(0,)])
+        self.assertEqual(self.rows("SELECT order_id, SUM(quantity) FROM shop_stock_events "
+                                   "WHERE action='CONSUME' GROUP BY order_id ORDER BY order_id"),
+                         [(1, -3), (2, -3)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM shop_order_allocations"), [(0,)])
+        dashboard = self.client.get("/catalog/admin/dashboard").data
+        self.assertIn(b"<span>Ready for Delivery</span><strong>0</strong>", dashboard)
+        self.assertIn(b"<span>Units to Produce</span><strong>0</strong>", dashboard)
+        self.assertIn(b"delivered", customer.get("/catalog/orders/1").data.lower())
+
     def test_order_can_be_fulfilled_without_production(self):
         self.create()
         self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="2", note="Opening")
@@ -650,6 +696,7 @@ class AdminTests(unittest.TestCase):
                      b"Mark as Delivered", b"Additional production is required", b"Payment", b"Order history",
                      b"Internal notes", b"12.50"):
             self.assertIn(text, page.data)
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
         response = self.post("/catalog/admin/fulfillment/1/allocate-all")
         self.assertEqual(response.status_code, 200)
         state = response.get_json()
@@ -662,6 +709,7 @@ class AdminTests(unittest.TestCase):
         response = self.post(item_url, delta="1", expected_quantity="1")
         self.assertEqual((response.status_code, response.get_json()["status"]), (200, "READY_FOR_DELIVERY"))
         self.assertEqual(response.get_json()["progress"], 100)
+        self.assertEqual(self.post(item_url, delta="1", expected_quantity="2").status_code, 409)
         response = self.post(item_url, delta="-1", expected_quantity="2")
         self.assertEqual((response.status_code, response.get_json()["status"]), (200, "IN_FULFILLMENT"))
         self.assertEqual(response.get_json()["items"][0]["available"], 1)
@@ -686,6 +734,9 @@ class AdminTests(unittest.TestCase):
     def test_fulfillment_competing_orders_and_permissions(self):
         self.create(qty="1")
         self.create(qty="1")
+        for order_id in (1, 2):
+            self.post(f"/catalog/admin/orders/{order_id}/status", expected_status="PENDING_REVIEW",
+                      status="IN_FULFILLMENT")
         self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
 
         def allocate(order_id):
@@ -708,6 +759,7 @@ class AdminTests(unittest.TestCase):
     def test_fulfillment_delivery_failure_rolls_back_and_history_is_honest(self):
         self.create(qty="1")
         self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
         self.post("/catalog/admin/fulfillment/1/allocate-all")
         self.execute("""
             CREATE TRIGGER fail_delivery BEFORE INSERT ON shop_stock_events
@@ -731,6 +783,7 @@ class AdminTests(unittest.TestCase):
         self.post("/catalog/admin/orders/new", **data)
         self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
         self.post("/catalog/admin/stock/8/adjust", action="ADD", quantity="1", note="Opening")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
         self.execute("""
             CREATE TRIGGER fail_second_allocation BEFORE INSERT ON shop_stock_events
             WHEN NEW.action='ALLOCATE' AND NEW.product_id=8
@@ -739,7 +792,7 @@ class AdminTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             self.post("/catalog/admin/fulfillment/1/allocate-all")
         self.assertEqual(self.rows("SELECT * FROM shop_order_allocations"), [])
-        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("PENDING_REVIEW",)])
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("IN_FULFILLMENT",)])
         self.execute("DROP TRIGGER fail_second_allocation")
         self.execute("INSERT INTO shop_order_allocations VALUES (1, 1, 2)")
         state = self.client.get("/catalog/admin/fulfillment/1/state").get_json()
@@ -747,6 +800,46 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(self.post("/catalog/admin/fulfillment/1/items/8/allocation",
                                    delta="1", expected_quantity="0").status_code, 409)
         self.assertIn(b"needs reconciliation", self.client.get("/catalog/admin/orders/1").data)
+
+    def test_pending_order_requires_approval_to_allocate_but_can_release_stock(self):
+        self.create(qty="3")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="3", note="Opening")
+        url = "/catalog/admin/fulfillment/1/items/7/allocation"
+        self.assertEqual(self.post(url, delta="1", expected_quantity="0").status_code, 409)
+        self.assertEqual(self.post("/catalog/admin/fulfillment/1/allocate-all").status_code, 409)
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("PENDING_REVIEW",)])
+        self.assertEqual(self.rows("SELECT * FROM shop_order_allocations"), [])
+        self.assertIn(b"Approve this order before allocating stock", self.client.get("/catalog/admin/orders/1").data)
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.assertEqual(self.post(url, delta="1", expected_quantity="0").status_code, 200)
+        self.post("/catalog/admin/orders/1/status", expected_status="IN_FULFILLMENT", status="PENDING_REVIEW")
+        released = self.post(url, delta="-1", expected_quantity="1")
+        self.assertEqual((released.status_code, released.get_json()["status"]), (200, "PENDING_REVIEW"))
+        self.assertEqual(self.rows("SELECT * FROM shop_order_allocations"), [])
+
+    def test_approval_of_fully_allocated_legacy_order_becomes_ready(self):
+        self.create(qty="2")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="2", note="Opening")
+        self.execute("INSERT INTO shop_order_allocations VALUES (1,1,2)")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("READY_FOR_DELIVERY",)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_order_allocations"), [(2,)])
+
+    def test_batch_and_adjustment_reject_inconsistent_or_overflowing_inventory(self):
+        self.create(qty="1")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="4294967294", note="Opening")
+        self.post("/catalog/admin/production/batches", product_id="7", planned_quantity="2", order_id="1")
+        response = self.post("/catalog/admin/production/batches/1", expected_status="PLANNED", expected_version="0",
+                             status="COMPLETED", produced_quantity="2", defective_quantity="0",
+                             production_date="2027-01-01", client=self.client)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.rows("SELECT status FROM shop_production_batches"), [("PLANNED",)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(4294967294,)])
+        self.execute("UPDATE shop_stock_lots SET quantity=1 WHERE id=1")
+        self.execute("INSERT INTO shop_order_allocations VALUES (1,1,2)")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="3", note="Invalid lot")
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(1,)])
+        self.assertEqual(self.rows("SELECT action FROM shop_stock_events"), [("ADD",)])
 
     def test_fulfillment_details_and_cancelled_order_are_read_only(self):
         self.create(qty="1")
@@ -1092,6 +1185,8 @@ class AdminTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             self.post("/catalog/admin/production/batches/1", expected_status="PLANNED", status="COMPLETED",
                       expected_version="0", produced_quantity="1", defective_quantity="0", production_date="2027-01-01")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Restock")
         self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(2,)])
         self.assertEqual(self.rows("SELECT quantity FROM shop_order_allocations"), [(2,)])
         self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("READY_FOR_DELIVERY",)])
@@ -1136,6 +1231,7 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(self.rows("SELECT status FROM shop_orders ORDER BY id"), [("READY_FOR_DELIVERY",), ("DELIVERED",)])
         self.assertEqual(self.rows("SELECT order_id, quantity FROM shop_order_allocations"), [(1, 2)])
+        self.assertIn(b"Ready status needs reconciliation", self.client.get("/catalog/admin/dashboard").data)
         self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(6,)])
         self.assertEqual(len(self.rows("SELECT * FROM shop_stock_reservations")), 2)
         self.assertEqual(self.rows("SELECT prepared_quantity FROM shop_order_items WHERE order_id=1"), [(2,)])

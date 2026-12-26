@@ -90,6 +90,7 @@ def dashboard():
         "overdue": [order for order in dated if order["delivery_date"] < today],
         "upcoming": [order for order in dated if today <= order["delivery_date"] <= today + timedelta(days=7)
                      and order["remaining"] > 0],
+        "reconciliation": [order for order in active if order["status"] == "READY_FOR_DELIVERY" and not order["ready"]],
         "unscheduled": [order for order in active if order["ready"] and not order["scheduled_delivery_date"]],
         "allocatable": [order for order in active if order["id"] in allocatable_ids],
     }
@@ -197,6 +198,14 @@ def change_status(order_id):
         if order["status"] != expected:
             flash("The order changed. Review its current status before trying again.", "error")
             return redirect(url_for("admin.order", order_id=order_id))
+        if expected == "PENDING_REVIEW" and target == "IN_FULFILLMENT":
+            from fulfillment import fulfillment_state
+            state, _ = fulfillment_state(db.cursor, order_id, expected, lock_products=True)
+            if state["reconciliation_required"]:
+                flash("Inventory or allocation data needs reconciliation.", "error")
+                return redirect(url_for("admin.order", order_id=order_id))
+            if state["items"] and state["remaining"] == 0:
+                target = "READY_FOR_DELIVERY"
         if target == "READY_FOR_DELIVERY":
             from inventory import allocate_order
             try:
