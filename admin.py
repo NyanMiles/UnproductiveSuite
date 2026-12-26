@@ -29,7 +29,7 @@ ORDER_VIEWS = {
     "all": ("All Orders", ()),
     "pending": ("Pending Review", ("PENDING_REVIEW",)),
     "drafts": ("Draft Orders", ("DRAFT",)),
-    "production": ("Production Backlog", ("PENDING_REVIEW", "IN_FULFILLMENT")),
+    "production": ("Production Queue", ("IN_FULFILLMENT", "READY_FOR_DELIVERY")),
     "fulfillment": ("Order workflow", ("PENDING_REVIEW", "IN_FULFILLMENT", "READY_FOR_DELIVERY")),
     "history": ("Order History", ("DELIVERED", "CANCELLED")),
 }
@@ -59,6 +59,8 @@ def prevent_caching(response):
 @admin_bp.get("/dashboard")
 @admin_required
 def dashboard():
+    from production import queue_data
+
     with database() as db:
         db.cursor.execute("SELECT status, COUNT(*) AS count FROM shop_orders GROUP BY status")
         counts = {row["status"]: row["count"] for row in db.cursor.fetchall()}
@@ -66,14 +68,9 @@ def dashboard():
         products = db.cursor.fetchone()["count"]
         db.cursor.execute("SELECT COUNT(*) AS count FROM shop_customers")
         customers = db.cursor.fetchone()["count"]
-        db.cursor.execute(
-            "SELECT COUNT(DISTINCT o.id) AS count FROM shop_orders o JOIN shop_order_items i ON i.order_id=o.id "
-            "WHERE o.status IN ('PENDING_REVIEW','IN_FULFILLMENT')"
-        )
-        backlog_count = db.cursor.fetchone()["count"]
+        _, production_totals = queue_data(db.cursor)
     return render_template(
-        "admin_dashboard.html", counts=counts, products=products, customers=customers,
-        backlog_count=backlog_count,
+        "admin_dashboard.html", counts=counts, products=products, customers=customers, production=production_totals,
     )
 
 

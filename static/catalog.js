@@ -16,6 +16,12 @@ document.querySelectorAll(".open-product-dialog").forEach((button) => {
     if (event.clientX < box.left || event.clientX > box.right ||
         event.clientY < box.top || event.clientY > box.bottom) dialog.close();
   });
+
+  document.querySelectorAll("form[data-prevent-double-submit]").forEach((form) => {
+    form.addEventListener("submit", () => {
+      form.querySelector('button[type="submit"]').disabled = true;
+    });
+  });
   const input = dialog.querySelector('input[name="quantity"]');
   dialog.querySelectorAll("[data-step]").forEach((step) => {
     step.addEventListener("click", () => {

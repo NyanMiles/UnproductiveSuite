@@ -191,7 +191,7 @@ class AdminTests(unittest.TestCase):
         dashboard = self.client.get("/catalog/admin/dashboard")
         self.assertEqual(dashboard.headers["Cache-Control"], "no-store")
         for label in (b"Dashboard", b"Products", b"All Orders", b"Pending Review", b"Draft Orders",
-                      b"Create Order", b"Order workflow", b"Production Backlog", b"Inventory",
+                      b"Create Order", b"Order workflow", b"Production Queue", b"Inventory",
                       b"Customers", b"Order History"):
             self.assertIn(label, dashboard.data)
 
@@ -244,11 +244,12 @@ class AdminTests(unittest.TestCase):
     def test_status_queues_and_transitions(self):
         self.create()
         self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/orders?view=pending").data)
-        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/production/").data)
+        self.assertNotIn(b"ORD-00000001", self.client.get("/catalog/admin/production/").data)
         self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/fulfillment/").data)
         self.assertEqual(self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW",
                                    status="READY_FOR_DELIVERY").status_code, 400)
         self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/production/").data)
         self.post("/catalog/admin/orders/1/status", expected_status="IN_FULFILLMENT", status="READY_FOR_DELIVERY")
         self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("IN_FULFILLMENT",)])
         self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="2", note="Opening")
@@ -738,7 +739,7 @@ class AdminTests(unittest.TestCase):
         self.execute("INSERT INTO shop_inventory (product_id, quantity) VALUES (7, 9)")
         self.execute(
             "INSERT INTO shop_orders (id, customer_id, checkout_revision, currency, total, status, source) "
-            "VALUES (9, 1, 'old', 'MXN', '1.00', 'PENDING_REVIEW', 'WEBSITE')"
+            "VALUES (9, 1, 'old', 'MXN', '1.00', 'IN_FULFILLMENT', 'WEBSITE')"
         )
         self.execute("INSERT INTO shop_order_items (order_id, product_id, name, quantity, unit_price) "
                      "VALUES (9, 99, 'Deleted print', 1, '1.00')")
@@ -787,10 +788,14 @@ class AdminTests(unittest.TestCase):
         self.create(action="PENDING_REVIEW", qty="10")
         self.create(action="PENDING_REVIEW", qty="5")
         self.create(action="DRAFT", qty="20")
+        for order_id in (1, 2):
+            self.post(f"/catalog/admin/orders/{order_id}/status", expected_status="PENDING_REVIEW",
+                      status="IN_FULFILLMENT")
         self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="8", note="Opening")
         backlog = self.client.get("/catalog/admin/production/?product=Print")
-        for expected in (b"Ordered: 15", b"Unallocated: 15", b"Available: 8",
-                         b"Allocated: 0", b"Required for production: <strong>7</strong>"):
+        for expected in (b"Pending Demand <strong>15</strong>", b"Available Stock <strong>8</strong>",
+                         b"To Produce <strong>7</strong>", b"Affected Orders <strong>2</strong>",
+                         b'Existing batch workflow', b'action="/catalog/admin/production/batches"'):
             self.assertIn(expected, backlog.data)
         self.assertNotIn(b"ORD-00000003", backlog.data)
         response = self.client.post("/catalog/admin/production/batches", data={
@@ -799,7 +804,7 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(self.rows("SELECT batch_id, order_id FROM shop_production_batch_orders ORDER BY order_id"),
                          [(1, 1), (1, 2)])
-        self.assertIn(b"Required for production: <strong>7</strong>",
+        self.assertIn(b"To Produce <strong>7</strong>",
                       self.client.get("/catalog/admin/production/").data)
         data = {"expected_status": "PLANNED", "expected_version": "0", "status": "COMPLETED", "produced_quantity": "6",
                 "defective_quantity": "2", "production_date": "2027-01-01", "expiration_date": "2099-01-01"}
@@ -808,9 +813,115 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots ORDER BY id"), [(8,), (4,)])
         self.assertEqual(self.rows("SELECT action, quantity FROM shop_stock_events WHERE action='PRODUCTION'"),
                          [("PRODUCTION", 4)])
-        self.assertIn(b"Required for production: <strong>3</strong>",
+        self.assertIn(b"To Produce <strong>3</strong>",
                       self.client.get("/catalog/admin/production/").data)
         self.assertIn(b"ORD-00000002", self.client.get("/catalog/admin/production/batches/1?print=1").data)
+
+    def test_production_queue_consolidates_approved_demand_and_filters_groups(self):
+        from production import database, queue_data
+
+        self.create(qty="4")
+        self.create(qty="3")
+        self.create(qty="50")
+        self.create(qty="20")
+        data = self.form()
+        data.update(customer_id="1", qty_7="0", qty_8="2", action="PENDING_REVIEW")
+        self.post("/catalog/admin/orders/new", **data)
+        self.create(qty="40")
+        self.execute("UPDATE shop_orders SET status='DELIVERED' WHERE id=6")
+        for order_id in (1, 2, 4, 5):
+            self.post(f"/catalog/admin/orders/{order_id}/status", expected_status="PENDING_REVIEW",
+                      status="IN_FULFILLMENT")
+        self.post("/catalog/admin/orders/4/status", expected_status="IN_FULFILLMENT",
+                  status="CANCELLED", reason="Cancelled")
+        self.execute("UPDATE shop_orders SET priority='HIGH', estimated_delivery_date='2027-02-01' WHERE id=1")
+        self.execute("UPDATE shop_orders SET estimated_delivery_date='2027-01-20' WHERE id=2")
+        self.execute("UPDATE shop_orders SET priority='URGENT', estimated_delivery_date='2027-03-01' WHERE id=5")
+        self.execute("UPDATE catalog_products SET sku='PRINT-001', image_url='https://example.test/print.png' WHERE id=7")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="5", note="Opening")
+        self.post("/catalog/admin/fulfillment/1/items/7/allocation", delta="1", expected_quantity="0")
+        self.post("/catalog/admin/orders/3/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.post("/catalog/admin/fulfillment/3/items/7/allocation", delta="1", expected_quantity="0")
+        self.post("/catalog/admin/orders/3/status", expected_status="IN_FULFILLMENT", status="PENDING_REVIEW")
+        with database() as db:
+            groups, totals = queue_data(db.cursor)
+        self.assertEqual([group["id"] for group in groups], [8, 7])
+        group = groups[1]
+        self.assertEqual((group["outstanding"], group["available"], group["required"], group["coverage"]),
+                         (6, 3, 3, 50.0))
+        self.assertEqual((group["priority"], str(group["earliest"])), ("HIGH", "2027-01-20"))
+        self.assertEqual([(order["order_id"], order["remaining"]) for order in group["orders"]], [(1, 3), (2, 3)])
+        self.assertEqual((totals["units"], totals["products"]), (5, 2))
+        page = self.client.get("/catalog/admin/production/").data
+        for expected in (b"PRINT-001", b"print.png", b'href="/catalog/admin/orders/1"',
+                         b"ORD-00000002", b"Pat", b"2027-01-20", b"High priority"):
+            self.assertIn(expected, page)
+        for excluded in (b"ORD-00000003", b"ORD-00000004", b"ORD-00000006"):
+            self.assertNotIn(excluded, page)
+        filtered = self.client.get("/catalog/admin/production/?priority=HIGH&delivery_date=2027-01-25").data
+        self.assertIn(b'data-product-id="7"', filtered)
+        self.assertNotIn(b'data-product-id="8"', filtered)
+        self.assertIn(b"ORD-00000001", filtered)
+        self.assertIn(b"ORD-00000002", filtered)
+        self.assertEqual(self.client.get("/catalog/admin/production/?priority=INVALID").status_code, 400)
+        self.assertEqual(self.client.get("/catalog/admin/production/?view=unknown").status_code, 400)
+
+        self.execute("UPDATE shop_orders SET priority='HIGH', estimated_delivery_date='2027-01-20' WHERE id=5")
+        self.execute("UPDATE shop_order_status_events SET created_at='2025-01-01' "
+                     "WHERE order_id=1 AND status='IN_FULFILLMENT'")
+        self.execute("UPDATE shop_order_status_events SET created_at='2026-01-01' "
+                     "WHERE order_id=5 AND status='IN_FULFILLMENT'")
+        with database() as db:
+            groups, _ = queue_data(db.cursor)
+        self.assertEqual([group["id"] for group in groups], [7, 8])
+
+    def test_register_partial_and_excess_production_updates_inventory_and_dashboard(self):
+        from production import database, queue_data
+
+        self.create(qty="2")
+        self.create(qty="2")
+        for order_id in (1, 2):
+            self.post(f"/catalog/admin/orders/{order_id}/status", expected_status="PENDING_REVIEW",
+                      status="IN_FULFILLMENT")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="2", note="Opening")
+        self.post("/catalog/admin/fulfillment/1/items/7/allocation", delta="1", expected_quantity="0")
+        self.post("/catalog/admin/production/7/register", quantity="1", notes="First print")
+        with database() as db:
+            groups, totals = queue_data(db.cursor)
+        self.assertEqual((groups[0]["outstanding"], groups[0]["available"], groups[0]["required"]), (3, 2, 1))
+        self.assertEqual(totals["produced_today"], 1)
+        self.assertEqual(self.rows("SELECT quantity FROM shop_order_allocations"), [(1,)])
+        self.post("/catalog/admin/production/7/register", quantity="5", notes="")
+        self.execute("INSERT INTO shop_stock_events (product_id, action, quantity, created_at) "
+                     "VALUES (7,'PRODUCTION',99,'2000-01-01 00:00:00')")
+        with database() as db:
+            groups, totals = queue_data(db.cursor)
+        self.assertEqual((groups[0]["outstanding"], groups[0]["available"], groups[0]["required"]), (3, 7, 0))
+        self.assertEqual(totals, {"units": 0, "products": 0, "produced_today": 6})
+        self.assertEqual(self.rows("SELECT quantity, note FROM shop_stock_events "
+                                   "WHERE action='PRODUCTION' AND created_at>'2001-01-01' ORDER BY id"),
+                         [(1, "First print"), (5, "Production registered")])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_order_allocations"), [(1,)])
+        self.assertNotIn(b'data-product-id="7"', self.client.get("/catalog/admin/production/").data)
+        self.assertIn(b'data-product-id="7"', self.client.get("/catalog/admin/production/?view=all").data)
+        dashboard = self.client.get("/catalog/admin/dashboard").data
+        self.assertIn(b"<strong>0</strong><span>Units to produce</span>", dashboard)
+        self.assertIn(b"<strong>6</strong><span>Units produced today (UTC)</span>", dashboard)
+        for invalid in ("0", "-1", "1.5", "4294967296", "4294967295"):
+            self.post("/catalog/admin/production/7/register", quantity=invalid)
+        self.assertEqual(self.rows("SELECT SUM(quantity) FROM shop_stock_lots"), [(8,)])
+
+    def test_register_production_rolls_back_if_movement_fails(self):
+        self.create(qty="2")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.execute("""
+            CREATE TRIGGER fail_production_event BEFORE INSERT ON shop_stock_events
+            WHEN NEW.action='PRODUCTION' BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/production/7/register", quantity="2")
+        self.assertEqual(self.rows("SELECT * FROM shop_stock_lots"), [])
+        self.assertEqual(self.rows("SELECT * FROM shop_stock_events"), [])
 
     def test_allocations_prevent_overselling_and_cancel_releases(self):
         self.create(action="PENDING_REVIEW", qty="5")
@@ -979,15 +1090,16 @@ class AdminTests(unittest.TestCase):
     def test_delivery_filter_priority_and_protected_product_deletion(self):
         data = self.form()
         data.update(customer_id="1", qty_7="2", qty_8="0", action="PENDING_REVIEW",
-                    scheduled_delivery_date="2027-02-01")
+                    estimated_delivery_date="2027-02-01", scheduled_delivery_date="2027-03-01")
         self.post("/catalog/admin/orders/new", **data)
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
         self.post("/catalog/admin/production/7/priority", priority="URGENT")
         self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/production/?delivery_date=2027-02-01").data)
         self.assertNotIn(b"ORD-00000001", self.client.get("/catalog/admin/production/?delivery_date=2027-01-01").data)
         self.assertEqual(self.rows("SELECT priority FROM shop_production_priorities"), [("URGENT",)])
         self.post("/catalog/admin/7/delete")
         self.assertEqual(self.rows("SELECT id FROM catalog_products WHERE id=7"), [(7,)])
-        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="CANCELLED", reason="No longer needed")
+        self.post("/catalog/admin/orders/1/status", expected_status="IN_FULFILLMENT", status="CANCELLED", reason="No longer needed")
         self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Stock")
         self.post("/catalog/admin/7/delete")
         self.assertEqual(self.rows("SELECT id FROM catalog_products WHERE id=7"), [(7,)])
@@ -998,6 +1110,7 @@ class AdminTests(unittest.TestCase):
                      "/catalog/admin/production/batches/1?print=1"):
             self.assertEqual(customer.get(path).status_code, 302)
         for path in ("/catalog/admin/stock/7/adjust", "/catalog/admin/stock/orders/1/products/7",
+                     "/catalog/admin/production/7/register",
                      "/catalog/admin/production/7/priority", "/catalog/admin/production/batches",
                      "/catalog/admin/production/batches/1"):
             self.assertEqual(customer.post(path).status_code, 302)

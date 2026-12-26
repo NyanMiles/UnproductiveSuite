@@ -3,7 +3,7 @@
 {% block content %}
 <section class="admin-page">
   <h1>Production batches<span class="accent">.</span></h1>
-  <p><a href="{{ url_for('production.backlog') }}">Back to backlog</a></p>
+  <p><a href="{{ url_for('production.backlog') }}">Back to production queue</a></p>
   {% for batch in batches %}
     <div class="admin-item"><a href="{{ url_for('production.batch', batch_id=batch.id) }}">BATCH-{{ '%08d'|format(batch.id) }} · {{ batch.product_name }}</a> · {{ batch.status }} · Planned {{ batch.planned_quantity }} · Produced {{ batch.produced_quantity }} · Accepted {{ batch.produced_quantity - batch.defective_quantity }} · Defective {{ batch.defective_quantity }} · {{ batch.production_date or 'No production date' }} · Expires {{ batch.expiration_date or 'Not set' }}</div>
   {% else %}<p>No batches.</p>{% endfor %}

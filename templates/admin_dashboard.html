@@ -7,7 +7,9 @@
   <div class="dashboard-grid">
     <a href="{{ url_for('admin.orders', view='pending') }}"><strong>{{ counts.get('PENDING_REVIEW', 0) }}</strong><span>Pending review</span></a>
     <a href="{{ url_for('admin.orders', view='drafts') }}"><strong>{{ counts.get('DRAFT', 0) }}</strong><span>Draft orders</span></a>
-    <a href="{{ url_for('production.backlog') }}"><strong>{{ backlog_count }}</strong><span>Orders with outstanding units</span></a>
+    <a href="{{ url_for('production.backlog') }}"><strong>{{ production.units }}</strong><span>Units to produce</span></a>
+    <a href="{{ url_for('production.backlog') }}"><strong>{{ production.products }}</strong><span>Products requiring production</span></a>
+    <a href="{{ url_for('production.backlog') }}"><strong>{{ production.produced_today }}</strong><span>Units produced today (UTC)</span></a>
     <a href="{{ url_for('fulfillment.index') }}"><strong>{{ counts.get('PENDING_REVIEW', 0) + counts.get('IN_FULFILLMENT', 0) + counts.get('READY_FOR_DELIVERY', 0) }}</strong><span>Active orders</span></a>
     <a href="{{ url_for('catalog.admin') }}"><strong>{{ products }}</strong><span>Products</span></a>
     <a href="{{ url_for('customers.admin_customers') }}"><strong>{{ customers }}</strong><span>Customers</span></a>

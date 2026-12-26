@@ -1,40 +1,99 @@
 {% extends "catalog_base.html" %}
-{% block title %}Production backlog{% endblock %}
+{% block title %}Production queue{% endblock %}
 {% block content %}
-<section class="admin-page">
-  <h1>Production backlog<span class="accent">.</span></h1>
-  <p>Active order demand excludes allocated units. Active batches do not reduce the requirement; accepted completed batches enter inventory once.</p>
+<section class="admin-page production-queue">
+  <p class="eyebrow">PRODUCTION</p>
+  <h1>Production queue<span class="accent">.</span></h1>
+  <p class="intro">Approved orders in fulfillment only. New production enters inventory and is not allocated automatically.</p>
+  <div class="dashboard-grid">
+    <div><strong>{{ totals.units }}</strong><span>Units to produce</span></div>
+    <div><strong>{{ totals.products }}</strong><span>Products requiring production</span></div>
+    <div><strong>{{ totals.produced_today }}</strong><span>Units produced today (UTC)</span></div>
+  </div>
+  <p class="intro">Summary totals cover all approved demand, regardless of filters.</p>
   <p><a href="{{ url_for('production.batches') }}">Production batch history →</a></p>
-  <form method="get" class="inventory-form">
-    <label>Product <input name="product" value="{{ product_filter }}"></label>
-    <label>Required by <input type="date" name="delivery_date" value="{{ date_filter }}"></label>
-    <button class="button">Filter</button>
+  <form method="get" class="fulfillment-filters">
+    <label>Demand
+      <select name="view"><option value="required" {% if view == 'required' %}selected{% endif %}>Production Required</option><option value="all" {% if view == 'all' %}selected{% endif %}>All Outstanding Demand</option></select>
+    </label>
+    <label>Product or SKU <input name="product" value="{{ product_filter }}"></label>
+    <label>Highest priority
+      <select name="priority"><option value="">All priorities</option>{% for value in priorities %}<option value="{{ value }}" {% if priority_filter == value %}selected{% endif %}>{{ value | title }}</option>{% endfor %}</select>
+    </label>
+    <label>Expected delivery on or before <input type="date" name="delivery_date" value="{{ date_filter }}"></label>
+    <button class="button" type="submit">Filter</button>
   </form>
-  {% for group in groups %}
-    <article class="admin-item">
-      <div>
-        <h2>{{ group.name }}</h2>
-        <p>Ordered: {{ group.demand }} · Unallocated: {{ group.outstanding }}</p>
-        <p>Available: {{ group.available }} · Allocated: {{ group.allocated }} · Required for production: <strong>{{ group.required }}</strong></p>
-        <p>Earliest delivery: {{ group.earliest or 'Not assigned' }}</p>
-        <form method="post" action="{{ url_for('production.priority', product_id=group.id) }}">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-          <label>Product priority <select name="priority">{% for value in priorities %}<option value="{{ value }}" {% if group.priority == value %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label>
-          <button class="button">Set priority</button>
-        </form>
-        <form method="post" action="{{ url_for('production.batches') }}" class="editor-form narrow-form">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-          <input type="hidden" name="product_id" value="{{ group.id }}">
-          <h3>Select related orders</h3>
-          {% for order in group.orders %}
-            <label><input type="checkbox" name="order_id" value="{{ order.order_id }}"> <a href="{{ url_for('admin.order', order_id=order.order_id) }}">ORD-{{ '%08d'|format(order.order_id) }}</a> · {{ order.customer_name or 'Customer' }} · {{ order.quantity - order.allocated }} unallocated</label>
-          {% endfor %}
-          <label>Planned quantity <input name="planned_quantity" type="number" min="1" max="4294967295" value="{{ group.required if group.required else 1 }}" required></label>
-          <label>Notes <textarea name="notes"></textarea></label>
-          <button class="button">Create production batch</button>
-        </form>
-      </div>
-    </article>
-  {% else %}<p>No active demand matches these filters.</p>{% endfor %}
+  <div class="production-cards">
+    {% for group in groups %}
+      <article class="production-card" data-product-id="{{ group.id }}">
+        <div class="production-heading">
+          <div class="admin-product">
+            {% if group.image_url %}<img class="admin-thumbnail" src="{{ group.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
+            <div><h2>{{ group.name }}</h2><p>SKU: {{ group.sku or 'Not assigned' }}</p></div>
+          </div>
+          <span class="production-priority">{{ group.priority | title }} priority</span>
+        </div>
+        <div class="production-metrics">
+          <span>Pending Demand <strong>{{ group.outstanding }}</strong></span>
+          <span>Available Stock <strong>{{ group.available }}</strong></span>
+          <span>To Produce <strong>{{ group.required }}</strong></span>
+          <span>Affected Orders <strong>{{ group.orders | length }}</strong></span>
+        </div>
+        <p>Earliest expected delivery: {{ group.earliest or 'Not assigned' }}</p>
+        <label for="coverage-{{ group.id }}">Available stock covers {{ group.coverage }}% of outstanding demand</label>
+        <progress id="coverage-{{ group.id }}" max="100" value="{{ group.coverage }}">{{ group.coverage }}%</progress>
+        <details class="production-orders">
+          <summary>Affected orders ({{ group.orders | length }})</summary>
+          <div class="inventory-table-wrap">
+            <table class="inventory-table">
+              <thead><tr><th>Order</th><th>Customer</th><th>Priority</th><th>Expected delivery</th><th>Remaining</th></tr></thead>
+              <tbody>{% for order in group.orders %}
+                <tr><td><a href="{{ url_for('admin.order', order_id=order.order_id) }}">ORD-{{ '%08d'|format(order.order_id) }}</a></td><td>{{ order.customer_name or 'Customer' }}</td><td>{{ order.priority | title }}</td><td>{{ order.estimated_delivery_date or 'Not assigned' }}</td><td>{{ order.remaining }}</td></tr>
+              {% endfor %}</tbody>
+            </table>
+          </div>
+        </details>
+        <button class="button open-product-dialog" type="button" data-dialog="production-{{ group.id }}" hidden>Register Production</button>
+        <dialog id="production-{{ group.id }}" class="product-dialog" aria-labelledby="production-title-{{ group.id }}">
+          <button class="dialog-close" type="button" aria-label="Close">×</button>
+          <h2 id="production-title-{{ group.id }}">Register production</h2>
+          <p>{{ group.name }}</p>
+          <form method="post" action="{{ url_for('production.register', product_id=group.id) }}" class="editor-form" data-prevent-double-submit>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="produced-{{ group.id }}">Successfully produced units</label>
+            <input id="produced-{{ group.id }}" type="number" name="quantity" min="1" max="4294967295" value="{{ group.required if group.required else 1 }}" required>
+            <label for="production-notes-{{ group.id }}">Notes <span class="optional">(optional)</span></label>
+            <textarea id="production-notes-{{ group.id }}" name="notes" rows="3" maxlength="65535"></textarea>
+            <button class="button" type="submit">Register Production</button>
+          </form>
+        </dialog>
+        <noscript>
+          <form method="post" action="{{ url_for('production.register', product_id=group.id) }}" class="editor-form narrow-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label>Successfully produced units <input type="number" name="quantity" min="1" max="4294967295" required></label>
+            <label>Notes (optional) <textarea name="notes" rows="3" maxlength="65535"></textarea></label>
+            <button class="button" type="submit">Register Production</button>
+          </form>
+        </noscript>
+        <details class="production-orders">
+          <summary>Existing batch workflow</summary>
+          <form method="post" action="{{ url_for('production.batches') }}" class="editor-form narrow-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="product_id" value="{{ group.id }}">
+            <strong>Related orders</strong>
+            {% for order in group.orders %}
+              <label class="checkbox"><input type="checkbox" name="order_id" value="{{ order.order_id }}"> ORD-{{ '%08d'|format(order.order_id) }} · {{ order.customer_name or 'Customer' }} · {{ order.remaining }} remaining</label>
+            {% endfor %}
+            <label for="planned-{{ group.id }}">Planned quantity</label>
+            <input id="planned-{{ group.id }}" name="planned_quantity" type="number" min="1" max="4294967295" value="{{ group.required if group.required else 1 }}" required>
+            <label for="batch-notes-{{ group.id }}">Notes</label>
+            <textarea id="batch-notes-{{ group.id }}" name="notes" rows="2"></textarea>
+            <button class="button" type="submit">Create production batch</button>
+          </form>
+        </details>
+      </article>
+    {% else %}<p>No products match these filters.</p>{% endfor %}
+  </div>
 </section>
+<script src="{{ url_for('static', filename='catalog.js') }}" defer></script>
 {% endblock %}
