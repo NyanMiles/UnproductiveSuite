@@ -6,7 +6,8 @@ from flask import Blueprint, abort, flash, jsonify, redirect, render_template, r
 from admin import SOURCES, parse_date
 from cart import record_status
 from catalog import admin_required, check_csrf, database
-from inventory import change_allocation, consume_allocated, lock_product, lot_rows, order_lot_allocations, parse_quantity
+from inventory import (change_allocation, consume_allocated, delivered_without_stock, lock_product, lot_rows,
+                       order_lot_allocations, parse_quantity, release_order)
 
 
 fulfillment_bp = Blueprint("fulfillment", __name__, url_prefix="/catalog/admin/fulfillment")
@@ -180,12 +181,15 @@ def fulfillment_state(cursor, order_id, status, lock_products=False):
         for item in items:
             lock_product(cursor, item["product_id"])
     delivered = {}
+    no_stock_marker = False
     if status == "DELIVERED":
         cursor.execute(
             "SELECT product_id, -SUM(quantity) AS quantity FROM shop_stock_events "
             "WHERE order_id=%s AND action='CONSUME' GROUP BY product_id", (order_id,),
         )
         delivered = {row["product_id"]: int(row["quantity"]) for row in cursor.fetchall()}
+        no_stock_marker = delivered_without_stock(cursor, order_id)
+    no_stock = no_stock_marker and not delivered
     details = {}
     result = []
     reconciliation_required = False
@@ -201,16 +205,23 @@ def fulfillment_state(cursor, order_id, status, lock_products=False):
         ):
             reconciliation_required = True
         details[product_id] = (lots, allocations)
+        remaining = 0 if no_stock else max(0, ordered - allocated)
         result.append({
             "product_id": product_id, "name": item["name"], "sku": item["sku"], "image_url": item["image_url"],
             "ordered": ordered, "allocated": allocated, "available": available,
-            "remaining": max(0, ordered - allocated),
-            "progress": round(allocated * 100 / ordered, 1) if ordered else 0,
+            "remaining": remaining,
+            "progress": 100 if no_stock else round(allocated * 100 / ordered, 1) if ordered else 0,
         })
+    summary = fulfillment_summary(result)
+    if no_stock and result:
+        summary["progress"] = 100
+        summary["remaining"] = 0
     return {
-        "status": status, "items": result, **fulfillment_summary(result),
-        "historical_incomplete": status == "DELIVERED" and any(
-            item["allocated"] != item["ordered"] for item in result
+        "status": status, "items": result, **summary,
+        "delivered_without_stock": no_stock,
+        "historical_incomplete": status == "DELIVERED" and (
+            (no_stock_marker and bool(delivered)) or
+            (not no_stock and any(item["allocated"] != item["ordered"] for item in result))
         ),
         "reconciliation_required": reconciliation_required,
     }, details
@@ -353,6 +364,41 @@ def deliver(order_id):
     except ValueError as exc:
         return jsonify(error=str(exc)), 409
     return jsonify(state)
+
+
+@fulfillment_bp.post("/<int:order_id>/fulfill-without-stock")
+@admin_required
+def fulfill_without_stock(order_id):
+    check_csrf()
+    try:
+        actual = parse_date(request.form.get("actual_delivery_date", "").strip())
+        if not actual:
+            raise ValueError("Enter the actual delivery date.")
+        if request.form.get("confirm_no_stock") != "yes":
+            raise ValueError("Confirm that this order was fulfilled without deducting inventory.")
+        with database() as db:
+            row = locked_order(db.cursor, order_id)
+            if row["status"] not in ACTIVE_STATES or row["status"] != request.form.get("expected_status", ""):
+                raise ValueError("The order changed or is no longer active. Review it before trying again.")
+            db.cursor.execute("SELECT product_id FROM shop_order_items WHERE order_id=%s LIMIT 1", (order_id,))
+            if not db.cursor.fetchone():
+                raise ValueError("An order must contain items before it can be fulfilled.")
+            db.cursor.execute(
+                "SELECT id FROM shop_stock_events WHERE order_id=%s AND action='CONSUME' LIMIT 1", (order_id,),
+            )
+            if db.cursor.fetchone():
+                raise ValueError("Delivery history is inconsistent; reconcile inventory before fulfilling this order.")
+            release_order(db.cursor, order_id)
+            db.cursor.execute("UPDATE shop_orders SET status='DELIVERED', actual_delivery_date=%s WHERE id=%s",
+                              (actual, order_id))
+            record_status(db.cursor, order_id, row["status"], "DELIVERED", "ADMIN",
+                          "Fulfilled without deducting inventory", kind="NO_STOCK")
+            db.connection.commit()
+    except ValueError as exc:
+        flash(str(exc), "error")
+    else:
+        flash("Order fulfilled without deducting inventory.", "success")
+    return redirect(url_for("admin.order", order_id=order_id))
 
 
 @fulfillment_bp.post("/<int:order_id>/status")

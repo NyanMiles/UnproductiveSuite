@@ -187,6 +187,8 @@ class AdminTests(unittest.TestCase):
             "/catalog/admin/orders/new", "/catalog/admin/orders/1/edit",
             "/catalog/admin/orders/1/status", "/catalog/admin/orders/1/notes",
             "/catalog/admin/orders/1/delivery-date", "/catalog/admin/orders/1/items/7/price",
+            "/catalog/admin/orders/1/delete",
+            "/catalog/admin/fulfillment/1/fulfill-without-stock",
             "/catalog/admin/inventory/7",
             "/catalog/admin/customers", "/catalog/admin/7/delete",
         ):
@@ -216,6 +218,8 @@ class AdminTests(unittest.TestCase):
         for path in ("/catalog/admin/orders/new", "/catalog/admin/orders/1/edit",
                      "/catalog/admin/orders/1/status", "/catalog/admin/orders/1/notes",
                      "/catalog/admin/orders/1/delivery-date", "/catalog/admin/orders/1/items/7/price",
+                     "/catalog/admin/orders/1/delete",
+                     "/catalog/admin/fulfillment/1/fulfill-without-stock",
                      "/catalog/admin/inventory/7",
                      "/catalog/admin/fulfillment/1/status", "/catalog/admin/fulfillment/1/items/7",
                      "/catalog/admin/fulfillment/1/priority", "/catalog/admin/fulfillment/1/payment",
@@ -229,7 +233,11 @@ class AdminTests(unittest.TestCase):
         data.update(customer_id="1", qty_7="2", qty_8="2", action="PENDING_REVIEW")
         self.post("/catalog/admin/orders/new", **data)
         page = self.client.get("/catalog/admin/orders/1")
-        self.assertIn(b'/catalog/admin/orders/1/items/7/price', page.data)
+        cards = re.findall(rb'<div class="fulfillment-item-heading">(.*?)<strong class="fulfillment-complete"',
+                           page.data, re.DOTALL)
+        self.assertEqual(len(cards), 2)
+        for product_id, card in zip((7, 8), cards):
+            self.assertIn(f'/catalog/admin/orders/1/items/{product_id}/price'.encode(), card)
         self.post("/catalog/admin/orders/1/items/7/price", unit_price="4.25", expected_price="12.50")
         self.assertEqual(self.rows("SELECT product_id, unit_price FROM shop_order_items ORDER BY product_id"),
                          [(7, "4.25"), (8, "3.25")])
@@ -256,11 +264,103 @@ class AdminTests(unittest.TestCase):
 
     def test_price_edit_invalidates_open_draft_form(self):
         self.create(action="DRAFT")
+        self.assertIn(b'/catalog/admin/orders/1/items/7/price', self.client.get("/catalog/admin/orders/1").data)
         draft = self.form("/catalog/admin/orders/1/edit")
         self.post("/catalog/admin/orders/1/items/7/price", unit_price="7.00", expected_price="12.50")
         draft.update(customer_id="1", qty_7="2", qty_8="0", action="DRAFT")
         self.assertEqual(self.post("/catalog/admin/orders/1/edit", **draft).status_code, 409)
         self.assertEqual(self.rows("SELECT total, draft_version FROM shop_orders"), [("14.00", 1)])
+
+    def test_delete_active_order_releases_stock_and_removes_order_dependencies(self):
+        self.create(qty="2")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="3", note="Opening")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.post("/catalog/admin/fulfillment/1/items/7/allocation", delta="1", expected_quantity="0")
+        self.post("/catalog/admin/orders/1/notes", note="Private note")
+        self.post("/catalog/admin/production/batches", product_id="7", planned_quantity="2", order_id="1")
+        self.execute("INSERT INTO shop_stock_reservations VALUES (1, 1, 1, 0)")
+        page = self.client.get("/catalog/admin/orders/1")
+        self.assertIn(b'/catalog/admin/orders/1/delete', page.data)
+        response = self.post("/catalog/admin/orders/1/delete", expected_status="IN_FULFILLMENT", confirmation="DELETE")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.client.get("/catalog/admin/orders/1").status_code, 404)
+        self.assertEqual(self.make_client(is_admin=False).get("/catalog/orders/1").status_code, 404)
+        for table in ("shop_orders", "shop_order_items", "shop_order_status_events",
+                      "shop_order_internal_notes", "shop_order_allocations", "shop_stock_reservations",
+                      "shop_production_batch_orders"):
+            self.assertEqual(self.rows(f"SELECT * FROM {table}"), [], table)
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(3,)])
+        self.assertEqual(self.rows("SELECT action, order_id FROM shop_stock_events ORDER BY id DESC LIMIT 1"),
+                         [("RELEASE", 1)])
+        movement_page = self.client.get("/catalog/admin/stock/7/movements")
+        self.assertIn(b"ORD-00000001", movement_page.data)
+        self.assertNotIn(b'href="/catalog/admin/orders/1"', movement_page.data)
+
+    def test_delete_delivered_order_restores_consumed_stock_and_keeps_ledger(self):
+        self.create(qty="3")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="First")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="2", note="Second")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.post("/catalog/admin/fulfillment/1/allocate-all")
+        self.post("/catalog/admin/fulfillment/1/deliver", actual_delivery_date="2027-01-01")
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots ORDER BY id"), [(0,), (0,)])
+        response = self.post("/catalog/admin/orders/1/delete", expected_status="DELIVERED", confirmation="DELETE")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots ORDER BY id"), [(1,), (2,)])
+        self.assertEqual(self.rows("SELECT action, quantity FROM shop_stock_events WHERE order_id=1 "
+                                   "AND action IN ('CONSUME', 'RESTORE') ORDER BY id"),
+                         [("CONSUME", -1), ("CONSUME", -2), ("RESTORE", 1), ("RESTORE", 2)])
+        self.assertEqual(self.post("/catalog/admin/orders/1/delete",
+                                   expected_status="DELIVERED", confirmation="DELETE").status_code, 404)
+
+    def test_delete_rejects_stale_unconfirmed_and_incomplete_delivery(self):
+        self.create(qty="1")
+        self.post("/catalog/admin/orders/1/delete", expected_status="PENDING_REVIEW", confirmation="")
+        self.post("/catalog/admin/orders/1/delete", expected_status="DRAFT", confirmation="DELETE")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("PENDING_REVIEW",)])
+        self.execute("UPDATE shop_orders SET status='DELIVERED'")
+        response = self.post("/catalog/admin/orders/1/delete", expected_status="DELIVERED", confirmation="DELETE")
+        self.assertIn(b"delivery history", self.client.get(response.location).data.lower())
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("DELIVERED",)])
+        self.assertEqual(self.rows("SELECT * FROM shop_stock_lots"), [])
+
+    def test_delete_delivery_rolls_back_if_ledger_write_fails(self):
+        self.create(qty="1")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.post("/catalog/admin/fulfillment/1/allocate-all")
+        self.post("/catalog/admin/fulfillment/1/deliver", actual_delivery_date="2027-01-01")
+        self.execute("""CREATE TRIGGER fail_restore BEFORE INSERT ON shop_stock_events
+                        WHEN NEW.action='RESTORE' BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/orders/1/delete", expected_status="DELIVERED", confirmation="DELETE")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("DELIVERED",)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(0,)])
+
+    def test_delete_delivered_order_rejects_stock_overflow(self):
+        self.create(qty="1")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.post("/catalog/admin/fulfillment/1/allocate-all")
+        self.post("/catalog/admin/fulfillment/1/deliver", actual_delivery_date="2027-01-01")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="4294967295", note="Replenished")
+        response = self.post("/catalog/admin/orders/1/delete", expected_status="DELIVERED", confirmation="DELETE")
+        self.assertIn(b"exceed", self.client.get(response.location).data)
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("DELIVERED",)])
+        self.assertEqual(self.rows("SELECT SUM(quantity) FROM shop_stock_lots"), [(4294967295,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM shop_stock_events WHERE action='RESTORE'"), [(0,)])
+
+    def test_delete_draft_and_cancelled_orders(self):
+        self.create(action="DRAFT")
+        self.create()
+        self.post("/catalog/admin/orders/2/status", expected_status="PENDING_REVIEW",
+                  status="CANCELLED", reason="No longer needed")
+        for order_id, status in ((1, "DRAFT"), (2, "CANCELLED")):
+            response = self.post(f"/catalog/admin/orders/{order_id}/delete",
+                                 expected_status=status, confirmation="DELETE")
+            self.assertEqual(response.status_code, 302)
+            self.assertEqual(self.client.get(f"/catalog/admin/orders/{order_id}").status_code, 404)
+        self.assertEqual(self.rows("SELECT * FROM shop_orders"), [])
 
     def test_draft_edit_submit_and_customer_draft_privacy(self):
         response, _ = self.create(action="DRAFT", comments="Initial")
@@ -820,6 +920,93 @@ class AdminTests(unittest.TestCase):
         self.assertTrue(state["historical_incomplete"])
         self.assertEqual(state["allocated"], 0)
         self.assertIn(b"Delivery history is incomplete", self.client.get("/catalog/admin/orders/1").data)
+
+    def test_retroactive_fulfillment_does_not_consume_stock_and_can_be_deleted(self):
+        self.create(qty="2")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="3", note="Opening")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.post("/catalog/admin/fulfillment/1/items/7/allocation", delta="1", expected_quantity="0")
+        page = self.client.get("/catalog/admin/orders/1")
+        self.assertIn(b'fulfill-without-stock', page.data)
+        url = "/catalog/admin/fulfillment/1/fulfill-without-stock"
+        response = self.post(url, expected_status="IN_FULFILLMENT",
+                             actual_delivery_date="2026-02-01", confirm_no_stock="yes")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.rows("SELECT status, actual_delivery_date, payment_status FROM shop_orders"),
+                         [("DELIVERED", "2026-02-01", "UNPAID")])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(3,)])
+        self.assertEqual(self.rows("SELECT * FROM shop_order_allocations"), [])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM shop_stock_events WHERE action='CONSUME'"), [(0,)])
+        self.assertEqual(self.rows("SELECT kind, status FROM shop_order_status_events ORDER BY id DESC LIMIT 1"),
+                         [("NO_STOCK", "DELIVERED")])
+        state = self.client.get("/catalog/admin/fulfillment/1/state").get_json()
+        self.assertTrue(state["delivered_without_stock"])
+        self.assertFalse(state["historical_incomplete"])
+        self.assertEqual((state["allocated"], state["remaining"], state["progress"]), (0, 0, 100))
+        page = self.client.get("/catalog/admin/orders/1")
+        self.assertIn(b"without deducting inventory", page.data)
+        self.assertIn(b"DELIVERED", self.make_client(is_admin=False).get("/catalog/orders/1").data.upper())
+        self.post("/catalog/admin/orders/1/delete", expected_status="DELIVERED", confirmation="DELETE")
+        self.assertEqual(self.rows("SELECT * FROM shop_orders"), [])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(3,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM shop_stock_events WHERE action='RESTORE'"), [(0,)])
+
+    def test_retroactive_fulfillment_checks_confirmation_status_and_date(self):
+        self.create(qty="1")
+        url = "/catalog/admin/fulfillment/1/fulfill-without-stock"
+        for expected, date, confirm in (
+            ("PENDING_REVIEW", "", "yes"), ("PENDING_REVIEW", "2026-02-30", "yes"),
+            ("PENDING_REVIEW", "2026-02-01", ""), ("IN_FULFILLMENT", "2026-02-01", "yes"),
+        ):
+            self.post(url, expected_status=expected, actual_delivery_date=date, confirm_no_stock=confirm)
+            self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("PENDING_REVIEW",)])
+        self.post(url, expected_status="PENDING_REVIEW", actual_delivery_date="2026-02-01", confirm_no_stock="yes")
+        self.post(url, expected_status="PENDING_REVIEW", actual_delivery_date="2026-02-01", confirm_no_stock="yes")
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM shop_order_status_events WHERE kind='NO_STOCK'"), [(1,)])
+
+    def test_retroactive_fulfillment_rolls_back_if_history_fails(self):
+        self.create(qty="2")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="2", note="Opening")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.post("/catalog/admin/fulfillment/1/items/7/allocation", delta="1", expected_quantity="0")
+        self.execute("""CREATE TRIGGER fail_no_stock_history BEFORE INSERT ON shop_order_status_events
+                        WHEN NEW.kind='NO_STOCK' BEGIN SELECT RAISE(ABORT, 'history unavailable'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.post("/catalog/admin/fulfillment/1/fulfill-without-stock", expected_status="IN_FULFILLMENT",
+                      actual_delivery_date="2026-02-01", confirm_no_stock="yes")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("IN_FULFILLMENT",)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_order_allocations"), [(1,)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(2,)])
+
+    def test_retroactive_fulfillment_ready_or_cancelled_order(self):
+        self.create(qty="1")
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="1", note="Opening")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.post("/catalog/admin/fulfillment/1/allocate-all")
+        url = "/catalog/admin/fulfillment/1/fulfill-without-stock"
+        self.post(url, expected_status="READY_FOR_DELIVERY", actual_delivery_date="2026-02-01",
+                  confirm_no_stock="yes")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("DELIVERED",)])
+        self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(1,)])
+        self.assertEqual(self.rows("SELECT * FROM shop_order_allocations"), [])
+        self.create()
+        self.post("/catalog/admin/orders/2/status", expected_status="PENDING_REVIEW", status="CANCELLED",
+                  reason="Cancelled")
+        self.post("/catalog/admin/fulfillment/2/fulfill-without-stock", expected_status="CANCELLED",
+                  actual_delivery_date="2026-02-01", confirm_no_stock="yes")
+        self.assertEqual(self.rows("SELECT status FROM shop_orders WHERE id=2"), [("CANCELLED",)])
+
+    def test_retroactive_fulfillment_with_conflicting_consumption_cannot_delete(self):
+        self.create(qty="1")
+        self.post("/catalog/admin/fulfillment/1/fulfill-without-stock", expected_status="PENDING_REVIEW",
+                  actual_delivery_date="2026-02-01", confirm_no_stock="yes")
+        self.execute("INSERT INTO shop_stock_events (order_id, product_id, action, quantity) "
+                     "VALUES (1, 7, 'CONSUME', -1)")
+        state = self.client.get("/catalog/admin/fulfillment/1/state").get_json()
+        self.assertTrue(state["historical_incomplete"])
+        response = self.post("/catalog/admin/orders/1/delete", expected_status="DELIVERED", confirmation="DELETE")
+        self.assertIn(b"inconsistent", self.client.get(response.location).data)
+        self.assertEqual(self.rows("SELECT status FROM shop_orders"), [("DELIVERED",)])
 
     def test_bulk_allocation_rolls_back_on_ledger_failure_and_detects_inconsistent_stock(self):
         data = self.form()

@@ -126,7 +126,7 @@ test("pending orders can release existing stock but cannot allocate, and deliver
     "allocate-all", "refresh-fulfillment", "mark-delivered", "fulfillment-delivery-date",
     "fulfillment-csrf", "history-refresh-notice", "fulfillment-status", "fulfillment-progress-text",
     "fulfillment-progress", "total-ordered", "total-allocated", "total-remaining", "fulfillment-readonly",
-    "historical-warning", "reconciliation-warning", "order-status-form", "manual-delivery-fields",
+    "historical-warning", "reconciliation-warning", "order-status-form", "manual-delivery-fields", "retroactive-controls",
   ]) ids[id] = new Element();
   ids.fulfillment.dataset = {
     transitions: JSON.stringify({ PENDING_REVIEW: ["IN_FULFILLMENT"], READY_FOR_DELIVERY: ["DELIVERED"] }),
@@ -137,6 +137,9 @@ test("pending orders can release existing stock but cannot allocate, and deliver
   const select = new Element();
   const expected = new Element();
   const submit = new Element();
+  const retroactiveExpected = new Element();
+  ids["retroactive-controls"].querySelector = () => retroactiveExpected;
+  ids["retroactive-controls"].querySelectorAll = () => [retroactiveExpected];
   ids["order-status-form"].querySelector = selector =>
     selector === 'select[name="status"]' ? select : expected;
   ids["order-status-form"].querySelectorAll = () => [select, expected, submit];
@@ -178,8 +181,10 @@ test("pending orders can release existing stock but cannot allocate, and deliver
   assert.equal(cards[1].minus.disabled, true);
   assert.equal(ids["allocate-all"].disabled, true);
   assert.match(ids["fulfillment-readonly"].textContent, /approve this order/i);
+  assert.equal(retroactiveExpected.value, "PENDING_REVIEW");
   ids["refresh-fulfillment"].handlers.click[0]();
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(retroactiveExpected.value, "READY_FOR_DELIVERY");
   assert.equal(ids["order-status-form"].handlers.submit.length, 1);
   ids["order-status-form"].handlers.submit[0]({ preventDefault() {} });
   assert.equal(confirmations, 1);

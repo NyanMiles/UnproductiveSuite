@@ -345,6 +345,53 @@ def consume_allocated(cursor, order_id):
     cursor.execute("DELETE FROM shop_order_allocations WHERE order_id=%s", (order_id,))
 
 
+def delivered_without_stock(cursor, order_id):
+    cursor.execute(
+        "SELECT id FROM shop_order_status_events "
+        "WHERE order_id=%s AND kind='NO_STOCK' AND status='DELIVERED' LIMIT 1", (order_id,),
+    )
+    return cursor.fetchone() is not None
+
+
+def restore_delivery(cursor, order_id):
+    cursor.execute("SELECT product_id, quantity FROM shop_order_items WHERE order_id=%s ORDER BY product_id", (order_id,))
+    items = list(cursor.fetchall())
+    cursor.execute(
+        "SELECT product_id, lot_id, quantity FROM shop_stock_events "
+        "WHERE order_id=%s AND action='CONSUME' ORDER BY product_id, lot_id", (order_id,),
+    )
+    movements = list(cursor.fetchall())
+    if delivered_without_stock(cursor, order_id):
+        if movements:
+            raise ValueError("Delivery history is inconsistent; reconcile inventory before deleting this order.")
+        return
+    totals = {}
+    for movement in movements:
+        if movement["lot_id"] is None or movement["quantity"] >= 0:
+            raise ValueError("Delivery history is incomplete or invalid; reconcile inventory before deleting this order.")
+        product_id = movement["product_id"]
+        totals[product_id] = totals.get(product_id, 0) - movement["quantity"]
+    if not items or totals != {item["product_id"]: item["quantity"] for item in items}:
+        raise ValueError("Delivery history is incomplete or invalid; reconcile inventory before deleting this order.")
+    for item in items:
+        lock_product(cursor, item["product_id"])
+    for item in items:
+        lots = lot_rows(cursor, item["product_id"])
+        if any(lot["reserved"] > lot["quantity"] for lot in lots):
+            raise ValueError("Inventory or allocation data needs reconciliation.")
+        if sum(lot["quantity"] for lot in lots) + totals[item["product_id"]] > MAX_QUANTITY:
+            raise ValueError("Restored stock would exceed the supported quantity.")
+        lot_ids = {lot["id"] for lot in lots}
+        if any(movement["lot_id"] not in lot_ids for movement in movements
+               if movement["product_id"] == item["product_id"]):
+            raise ValueError("Delivery history refers to missing stock lots; reconcile inventory before deleting this order.")
+    for movement in movements:
+        quantity = -movement["quantity"]
+        cursor.execute("UPDATE shop_stock_lots SET quantity=quantity+%s WHERE id=%s", (quantity, movement["lot_id"]))
+        event(cursor, movement["product_id"], movement["lot_id"], "RESTORE", quantity, order_id,
+              note="Stock restored after order deletion")
+
+
 @inventory_bp.after_request
 def prevent_caching(response):
     response.headers["Cache-Control"] = "no-store"
@@ -443,7 +490,11 @@ def reserve(order_id, product_id):
 def movements(product_id):
     with database() as db:
         product = lock_product(db.cursor, product_id)
-        db.cursor.execute("SELECT * FROM shop_stock_events WHERE product_id=%s ORDER BY id DESC", (product_id,))
+        db.cursor.execute(
+            "SELECT e.*, o.id AS existing_order_id FROM shop_stock_events e "
+            "LEFT JOIN shop_orders o ON o.id=e.order_id WHERE e.product_id=%s ORDER BY e.id DESC",
+            (product_id,),
+        )
         events = db.cursor.fetchall()
     return render_template("inventory_detail.html", product=product, events=events, allocations=None)
 

@@ -15,6 +15,7 @@
   </div>
   <p class="intro" id="fulfillment-readonly" role="status" {% if order.status in ('IN_FULFILLMENT', 'READY_FOR_DELIVERY') %}hidden{% endif %}>
     {% if order.status == 'PENDING_REVIEW' %}Approve this order before allocating stock. Existing allocations can be released.
+    {% elif order.status == 'DELIVERED' and state.delivered_without_stock %}Delivered without deducting inventory; existing allocations were released.
     {% elif order.status == 'DELIVERED' %}Delivered orders are read-only; their allocated stock has already been deducted.
     {% elif order.status == 'CANCELLED' %}Cancelled orders are read-only; their allocations have been released.{% endif %}
   </p>
@@ -22,7 +23,7 @@
   <p class="cart-warning" id="reconciliation-warning" {% if not state.reconciliation_required %}hidden{% endif %}>Inventory or allocation data needs reconciliation before fulfillment can continue.</p>
   <p class="cart-warning" id="fulfillment-error" role="alert" hidden></p>
   <p id="fulfillment-loading" role="status" hidden>Updating fulfillment…</p>
-  <noscript><p class="cart-warning">JavaScript is required to manage allocations and delivery.</p></noscript>
+  <noscript><p class="cart-warning">JavaScript is required to manage allocations and standard delivery.</p></noscript>
   <div class="fulfillment-actions">
     <button class="button" type="button" id="allocate-all" disabled>Allocate All Available Stock</button>
     <button type="button" id="refresh-fulfillment" disabled>Refresh quantities</button>
@@ -33,8 +34,8 @@
       <article class="fulfillment-item" data-product-id="{{ item.product_id }}" data-allocation-url="{{ url_for('fulfillment.update_allocation', order_id=order.id, product_id=item.product_id) }}">
         <div class="fulfillment-item-heading">
           {% if item.image_url %}<img class="admin-thumbnail" src="{{ item.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
-          <div><h2>{{ item.name }}</h2><p>SKU: {{ item.sku or 'Not assigned' }}</p><p>{{ item.ordered }} × {{ order.currency }} ${{ item_prices[item.product_id] }} · {{ order.currency }} ${{ item.ordered * item_prices[item.product_id] }}</p></div>
-          <strong class="fulfillment-complete" data-field="complete" {% if item.allocated != item.ordered %}hidden{% endif %}>Fully allocated ✓</strong>
+          <div><h2>{{ item.name }}</h2><p>SKU: {{ item.sku or 'Not assigned' }}</p><p>{{ item.ordered }} × {{ order.currency }} ${{ item_prices[item.product_id] }} · {{ order.currency }} ${{ item.ordered * item_prices[item.product_id] }}</p>{{ price_editor(item) }}</div>
+          <strong class="fulfillment-complete" data-field="complete" {% if item.allocated != item.ordered and not state.delivered_without_stock %}hidden{% endif %}>{{ 'Fulfilled without stock' if state.delivered_without_stock else 'Fully allocated ✓' }}</strong>
         </div>
         <div class="fulfillment-item-metrics">
           <span>Ordered <strong data-field="ordered">{{ item.ordered }}</strong></span>
@@ -57,6 +58,20 @@
     <input id="fulfillment-delivery-date" type="date" min="1000-01-01" value="{{ today }}" {% if order.status not in active_states %}disabled{% endif %}>
     <button class="button" id="mark-delivered" type="button" disabled>Mark as Delivered</button>
   </div>
+  {% if order.status in active_states %}
+    <details id="retroactive-controls">
+      <summary>Fulfill order without inventory</summary>
+      <p class="intro">For orders already fulfilled outside this system. This marks the order delivered without deducting inventory and releases any existing allocations. Payment status is unchanged.</p>
+      <form method="post" action="{{ url_for('fulfillment.fulfill_without_stock', order_id=order.id) }}" class="editor-form narrow-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="expected_status" value="{{ order.status }}">
+        <label for="retroactive-delivery-date">Actual delivery date</label>
+        <input id="retroactive-delivery-date" name="actual_delivery_date" type="date" min="1000-01-01" value="{{ today }}" required>
+        <label class="checkbox"><input type="checkbox" name="confirm_no_stock" value="yes" required> I confirm this order was fulfilled without deducting inventory here.</label>
+        <button class="button" type="submit">Fulfill order without inventory</button>
+      </form>
+    </details>
+  {% endif %}
   <script id="fulfillment-initial-state" type="application/json">{{ state | tojson }}</script>
   <script src="{{ url_for('static', filename='fulfillment.js') }}" defer></script>
 </section>

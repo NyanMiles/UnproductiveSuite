@@ -148,6 +148,11 @@ button,a{touch-action:manipulation}
 .fulfillment-items{display:grid;gap:14px}
 .fulfillment-item-heading{justify-content:flex-start}
 .fulfillment-item-heading p{margin:5px 0;font-size:12px;color:var(--muted)}
+.item-price-editor{margin-top:10px;font-size:12px}
+.item-price-editor label{display:block;font-weight:bold;margin-bottom:6px}
+.item-price-editor div{display:flex;flex-wrap:wrap;gap:8px}
+.item-price-editor input{width:125px;max-width:100%;padding:10px;border:1px solid var(--line);color:var(--ink)}
+.item-price-editor .button{padding:10px 12px}
 .fulfillment-complete{margin-left:auto;color:#39734b;font-size:12px}
 .fulfillment-item-metrics{margin-top:20px}
 .allocation-control{display:flex;align-items:center;gap:12px;font-size:13px}

@@ -1,6 +1,17 @@
 {% extends "catalog_base.html" %}
 {% block title %}Order ORD-{{ '%08d'|format(order.id) }}{% endblock %}
 {% block content %}
+{% macro price_editor(item) %}
+  <form method="post" action="{{ url_for('admin.set_item_price', order_id=order.id, product_id=item.product_id) }}" class="item-price-editor">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="expected_price" value="{{ item_prices[item.product_id] }}">
+    <label for="item-price-{{ item.product_id }}">{{ item.name }} unit price ({{ order.currency }})</label>
+    <div>
+      <input id="item-price-{{ item.product_id }}" name="unit_price" type="number" min="0" max="99999999.99" step="0.01" value="{{ item_prices[item.product_id] }}" required>
+      <button class="button" type="submit">Update price</button>
+    </div>
+  </form>
+{% endmacro %}
 <section class="admin-page">
   <a class="back-link" href="{{ url_for('admin.orders') }}">← All orders</a>
   <p class="eyebrow">ORDER MANAGEMENT</p>
@@ -28,6 +39,7 @@
   <p><strong>Scheduled delivery:</strong> {{ order.scheduled_delivery_date or 'Not assigned' }} · <strong>Actual delivery:</strong> <span id="order-actual-delivery">{{ order.actual_delivery_date or 'Not recorded' }}</span> · <strong>Method:</strong> {{ (order.delivery_method | replace('_', ' ')) if order.delivery_method else 'Not assigned' }}</p>
   {% if order.delivery_notes %}<p><strong>Delivery notes:</strong> {{ order.delivery_notes }}</p>{% endif %}
   <p><a href="{{ url_for('fulfillment.print_orders', order_id=order.id) }}">Print order →</a>{% if order.customer_phone %} · <a href="tel:{{ order.customer_phone }}">Call customer →</a>{% endif %}</p>
+  {% if items %}<p class="intro">Price changes apply only to this order; catalog prices, stock, and payment status are unchanged.</p>{% endif %}
   {% if state %}
     {% include "fulfillment_panel.html" %}
   {% else %}
@@ -36,7 +48,7 @@
       <div class="admin-item">
         <div class="admin-product">
           {% if item.image_url %}<img class="admin-thumbnail" src="{{ item.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
-          <div><h2>{{ item.name }}</h2><p>{{ item.quantity }} × {{ order.currency }} ${{ item.unit_price }}</p></div>
+          <div><h2>{{ item.name }}</h2><p>{{ item.quantity }} × {{ order.currency }} ${{ item.unit_price }}</p>{{ price_editor(item) }}</div>
         </div>
         <div><span>{{ order.currency }} ${{ item.quantity * item.unit_price }}</span>
         </div>
@@ -47,21 +59,6 @@
   </div>
   {% endif %}
   <p class="cart-total">Total: {{ order.currency }} ${{ order.total }}</p>
-  {% if items %}
-    <details>
-      <summary>Edit product prices</summary>
-      <p class="intro">Changes apply only to this order. The order total is recalculated; catalog prices, stock, and payment status are unchanged.</p>
-      {% for item in items %}
-        <form method="post" action="{{ url_for('admin.set_item_price', order_id=order.id, product_id=item.product_id) }}" class="editor-form narrow-form">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-          <input type="hidden" name="expected_price" value="{{ item.unit_price }}">
-          <label for="item-price-{{ item.product_id }}">{{ item.name }} unit price ({{ order.currency }})</label>
-          <input id="item-price-{{ item.product_id }}" name="unit_price" type="number" min="0" max="99999999.99" step="0.01" value="{{ item.unit_price }}" required>
-          <button class="button" type="submit">Update price</button>
-        </form>
-      {% endfor %}
-    </details>
-  {% endif %}
   {% if order.status == 'DRAFT' and order.created_by == 'ADMIN' %}
     <p><a class="button" href="{{ url_for('admin.edit_order', order_id=order.id) }}">Edit draft</a></p>
   {% endif %}
@@ -110,6 +107,17 @@
       </form>
     </details>
   {% endif %}
+  <details>
+    <summary>Delete order permanently</summary>
+    <p class="cart-warning">This deletes the order and its notes and status history. Allocated stock is released; stock consumed by a delivered order is restored. Inventory movements remain, and payments are not refunded. This cannot be undone.</p>
+    <form method="post" action="{{ url_for('admin.delete_order', order_id=order.id) }}" class="editor-form narrow-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="expected_status" value="{{ order.status }}">
+      <label for="delete-confirmation">Type DELETE to confirm</label>
+      <input id="delete-confirmation" name="confirmation" pattern="DELETE" required autocomplete="off">
+      <button class="button" type="submit">Delete order permanently</button>
+    </form>
+  </details>
   {% if order.status not in ('PENDING_REVIEW', 'IN_FULFILLMENT', 'READY_FOR_DELIVERY', 'DELIVERED') %}
   <h2>Estimated delivery date</h2>
   <p class="intro">An estimate is not a confirmed delivery date. Leave blank to clear it.</p>
@@ -142,7 +150,7 @@
     {% for event in history %}
       <div class="admin-item">
         <div>
-          <p>{{ 'Legacy progress' if event.kind == 'FULFILLMENT' else event.kind }}: {{ event.previous_status | replace('_', ' ') if event.previous_status else 'Created' }} → {{ event.status | replace('_', ' ') }}</p>
+          <p>{{ 'Legacy progress' if event.kind == 'FULFILLMENT' else 'ORDER' if event.kind == 'NO_STOCK' else event.kind }}: {{ event.previous_status | replace('_', ' ') if event.previous_status else 'Created' }} → {{ event.status | replace('_', ' ') }}</p>
           <span>{{ event.created_at }} UTC · {{ event.actor }}</span>
           {% if event.reason %}<p>Reason: {{ event.reason }}</p>{% endif %}
         </div>

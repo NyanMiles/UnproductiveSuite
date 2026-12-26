@@ -10,7 +10,7 @@
       <tbody>{% for event in events %}<tr>
         <td>{{ event.created_at }} UTC</td><td>{{ event.action }}</td><td>{{ event.quantity }}</td>
         <td>{{ event.note or 'Not recorded' }}</td><td>{{ event.administrator or 'Not recorded' }}</td>
-        <td>{% if event.order_id %}<a href="{{ url_for('admin.order', order_id=event.order_id) }}">ORD-{{ '%08d'|format(event.order_id) }}</a>{% else %}—{% endif %}</td>
+        <td>{% if event.existing_order_id %}<a href="{{ url_for('admin.order', order_id=event.order_id) }}">ORD-{{ '%08d'|format(event.order_id) }}</a>{% elif event.order_id %}ORD-{{ '%08d'|format(event.order_id) }} (deleted){% else %}—{% endif %}</td>
       </tr>{% else %}<tr><td colspan="6">No movements.</td></tr>{% endfor %}</tbody>
     </table></div>
   {% else %}

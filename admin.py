@@ -260,6 +260,38 @@ def add_note(order_id):
     return redirect(url_for("admin.order", order_id=order_id))
 
 
+@admin_bp.post("/orders/<int:order_id>/delete")
+@admin_required
+def delete_order(order_id):
+    check_csrf()
+    if request.form.get("confirmation", "") != "DELETE":
+        flash("Type DELETE to confirm permanent deletion.", "error")
+        return redirect(url_for("admin.order", order_id=order_id))
+    with database() as db:
+        db.cursor.execute("SELECT status FROM shop_orders WHERE id=%s FOR UPDATE", (order_id,))
+        order = db.cursor.fetchone()
+        if not order:
+            abort(404)
+        if order["status"] != request.form.get("expected_status", ""):
+            flash("The order changed. Review it before deleting.", "error")
+            return redirect(url_for("admin.order", order_id=order_id))
+        from inventory import release_order, restore_delivery
+        try:
+            if order["status"] == "DELIVERED":
+                restore_delivery(db.cursor, order_id)
+            release_order(db.cursor, order_id)
+        except ValueError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("admin.order", order_id=order_id))
+        for table in ("shop_stock_reservations", "shop_production_batch_orders", "shop_order_internal_notes",
+                      "shop_order_status_events", "shop_order_items"):
+            db.cursor.execute(f"DELETE FROM {table} WHERE order_id=%s", (order_id,))
+        db.cursor.execute("DELETE FROM shop_orders WHERE id=%s", (order_id,))
+        db.connection.commit()
+    flash("Order permanently deleted.", "success")
+    return redirect(url_for("admin.orders"))
+
+
 @admin_bp.post("/orders/<int:order_id>/delivery-date")
 @admin_required
 def set_delivery_date(order_id):

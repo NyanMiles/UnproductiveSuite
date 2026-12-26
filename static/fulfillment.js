@@ -18,6 +18,7 @@
   const transitions = JSON.parse(root.dataset.transitions);
   const statusForm = document.getElementById("order-status-form");
   const cancelControls = document.getElementById("cancel-order-controls");
+  const retroactiveControls = document.getElementById("retroactive-controls");
   const statusSelect = statusForm && statusForm.querySelector('select[name="status"]');
   const historyNotice = document.getElementById("history-refresh-notice");
   const label = value => value.toLowerCase().replaceAll("_", " ").replace(/\b\w/g, char => char.toUpperCase());
@@ -43,7 +44,9 @@
     if (state.status === "PENDING_REVIEW") {
       readonly.textContent = "Approve this order before allocating stock. Existing allocations can be released.";
     } else if (state.status === "DELIVERED") {
-      readonly.textContent = "Delivered orders are read-only; their allocated stock has already been deducted.";
+      readonly.textContent = state.delivered_without_stock
+        ? "Delivered without deducting inventory; existing allocations were released."
+        : "Delivered orders are read-only; their allocated stock has already been deducted.";
     } else if (state.status === "CANCELLED") {
       readonly.textContent = "Cancelled orders are read-only; their allocations have been released.";
     }
@@ -57,7 +60,8 @@
       field("allocated").textContent = `${item.allocated} / ${item.ordered}`;
       field("progress").value = item.progress;
       field("progress").textContent = `${item.progress}%`;
-      field("complete").hidden = item.allocated !== item.ordered;
+      field("complete").hidden = item.allocated !== item.ordered && !state.delivered_without_stock;
+      field("complete").textContent = state.delivered_without_stock ? "Fulfilled without stock" : "Fully allocated ✓";
       field("production").hidden = !canAllocate || item.remaining <= item.available;
       card.querySelector('[data-action="release"]').disabled = busy || !canRelease || item.allocated === 0;
       card.querySelector('[data-action="allocate"]').disabled = busy || !canAllocate || item.remaining === 0 || item.available <= 0;
@@ -80,6 +84,11 @@
       cancelControls.hidden = !(transitions[state.status] || []).includes("CANCELLED");
       cancelControls.querySelector('[name="expected_status"]').value = state.status;
       for (const control of cancelControls.querySelectorAll("input, textarea, button")) control.disabled = busy || needsRefresh;
+    }
+    if (retroactiveControls) {
+      retroactiveControls.hidden = !editable;
+      retroactiveControls.querySelector('[name="expected_status"]').value = state.status;
+      for (const control of retroactiveControls.querySelectorAll("input, button")) control.disabled = busy || needsRefresh;
     }
     if ("actual_delivery_date" in state) {
       document.getElementById("order-actual-delivery").textContent = state.actual_delivery_date || "Not recorded";
