@@ -1,20 +1,26 @@
 {% extends "catalog_base.html" %}
 {% block title %}Inventory details{% endblock %}
 {% block content %}
-<section class="admin-page">
-  <a href="{{ url_for('inventory.index') }}">← Inventory</a>
-  <h1>{{ product.name }} · {{ 'Movements' if events is not none else 'Allocations' }}</h1>
+<section class="admin-page inventory-page">
+  <a class="back-link" href="{{ url_for('inventory.index') }}">← Inventory</a>
+  <p class="eyebrow">{{ product.name }}</p>
+  <h1>{{ 'Movements' if events is not none else 'Allocations' }}<span class="accent">.</span></h1>
   {% if events is not none %}
+    <p class="intro">Stock changes and activity for this product.</p>
     <div class="inventory-table-wrap"><table class="inventory-table">
-      <thead><tr><th>Timestamp</th><th>Type</th><th>Quantity change</th><th>Reason</th><th>Administrator</th><th>Order</th></tr></thead>
+      <thead><tr><th>Type</th><th>Change</th><th>Previous</th><th>Resulting</th><th>Date and time</th><th>Details</th></tr></thead>
       <tbody>{% for event in events %}<tr>
-        <td>{{ event.created_at }} UTC</td><td>{{ event.action }}</td><td>{{ event.quantity }}</td>
-        <td>{{ event.note or 'Not recorded' }}</td><td>{{ event.administrator or 'Not recorded' }}</td>
-        <td>{% if event.existing_order_id %}<a href="{{ url_for('admin.order', order_id=event.order_id) }}">ORD-{{ '%08d'|format(event.order_id) }}</a>{% elif event.order_id %}ORD-{{ '%08d'|format(event.order_id) }} (deleted){% else %}—{% endif %}</td>
+        <td>{{ event.action | replace('_', ' ') | title }}</td><td>{{ '+' if event.quantity > 0 else '' }}{{ event.quantity }}</td><td>{{ event.previous_stock }}</td><td>{{ event.resulting_stock }}</td><td>{{ event.created_at }} UTC</td>
+        <td>{% if event.existing_order_id %}<a class="inventory-detail-link" href="{{ url_for('admin.order', order_id=event.order_id) }}">ORD-{{ '%08d'|format(event.order_id) }}</a>{% elif event.order_id %}ORD-{{ '%08d'|format(event.order_id) }} (deleted){% endif %}
+          {% if event.note %}<div>{{ event.note }}</div>{% endif %}<small>{{ event.administrator or 'Administrator not recorded' }}</small></td>
       </tr>{% else %}<tr><td colspan="6">No movements.</td></tr>{% endfor %}</tbody>
     </table></div>
   {% else %}
-    {% for allocation in allocations %}<p><a href="{{ url_for('admin.order', order_id=allocation.order_id) }}">ORD-{{ '%08d'|format(allocation.order_id) }}</a> · {{ allocation.status | replace('_', ' ') | title }} · {{ allocation.quantity }} units</p>{% else %}<p>No allocations.</p>{% endfor %}
+    <p class="intro">Orders with stock allocated to them.</p>
+    <div class="inventory-table-wrap"><table class="inventory-table">
+      <thead><tr><th>Order</th><th>Customer</th><th>Allocated</th><th>Status</th><th>Delivery date</th></tr></thead>
+      <tbody>{% for allocation in allocations %}<tr><td><a class="inventory-detail-link" href="{{ url_for('admin.order', order_id=allocation.order_id) }}">ORD-{{ '%08d'|format(allocation.order_id) }}</a></td><td>{{ allocation.customer_name }}</td><td>{{ allocation.quantity }}</td><td>{{ allocation.status | replace('_', ' ') | title }}</td><td>{{ allocation.delivery_date or 'Not scheduled' }}</td></tr>{% else %}<tr><td colspan="5">No allocations.</td></tr>{% endfor %}</tbody>
+    </table></div>
   {% endif %}
 </section>
 {% endblock %}

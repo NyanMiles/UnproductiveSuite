@@ -1,47 +1,87 @@
 {% extends "catalog_base.html" %}
 {% block title %}Inventory{% endblock %}
 {% block content %}
-<section class="admin-page">
-  <h1>Inventory<span class="accent">.</span></h1>
-  <div class="dashboard-grid">
-    <div><strong>{{ totals.on_hand }}</strong><span>On Hand</span></div>
-    <div><strong>{{ totals.allocated }}</strong><span>Allocated</span></div>
-    <div><strong>{{ totals.available_stock }}</strong><span>Available</span></div>
+<section class="admin-page inventory-page" data-max-quantity="{{ max_quantity }}">
+  <div class="admin-heading inventory-heading">
+    <div><p class="eyebrow">STOCK MANAGEMENT</p><h1>Inventory<span class="accent">.</span></h1><p class="intro">Keep track of your finished products.</p></div>
+    <button class="button" type="button" data-open-bulk>+ Add Stock</button>
   </div>
-  <form method="get" class="inventory-form">
-    <label>Search name or SKU <input name="q" value="{{ search }}"></label>
-    <label>Stock <select name="filter">
+  <div class="dashboard-grid inventory-summary">
+    <div><span>On Hand</span><strong>{{ totals.on_hand }}</strong><small>Physical units</small></div>
+    <div><span>Allocated</span><strong>{{ totals.allocated }}</strong><small>Committed to orders</small></div>
+    <div><span>Available</span><strong>{{ totals.available_stock }}</strong><small>Ready to allocate</small></div>
+    <div><span>Out of Stock</span><strong>{{ totals.out_of_stock }}</strong><small>Products with no stock</small></div>
+  </div>
+  <form method="get" class="inventory-filters">
+    <label>Search products<input name="q" value="{{ search }}" placeholder="Search by name or SKU"></label>
+    <label>Stock status<select name="filter">
       <option value="all" {% if stock_filter == 'all' %}selected{% endif %}>All products</option>
+      <option value="in" {% if stock_filter == 'in' %}selected{% endif %}>In Stock</option>
+      <option value="allocated" {% if stock_filter == 'allocated' %}selected{% endif %}>Fully Allocated</option>
+      <option value="out" {% if stock_filter == 'out' %}selected{% endif %}>Out of Stock</option>
       <option value="low" {% if stock_filter == 'low' %}selected{% endif %}>Low stock (1–5 available)</option>
-      <option value="out" {% if stock_filter == 'out' %}selected{% endif %}>Out of stock</option>
     </select></label>
-    <button class="button">Search</button>
+    <button class="button" type="submit">Search</button>
   </form>
   <div class="inventory-table-wrap">
     <table class="inventory-table">
-      <thead><tr><th>Product</th><th>SKU</th><th>On Hand</th><th>Allocated</th><th>Available</th><th>Actions</th></tr></thead>
+      <thead><tr><th>Product</th><th>On Hand</th><th>Allocated</th><th>Available</th><th>Actions</th></tr></thead>
       <tbody>
       {% for product in products %}
-        <tr>
-          <td><div class="admin-product">{% if product.image_url %}<img class="admin-thumbnail" src="{{ product.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %} {{ product.name }}</div></td>
-          <td>{{ product.sku or '—' }}</td><td>{{ product.on_hand }}</td><td>{{ product.allocated }}</td><td>{{ product.available_stock }}</td>
-          <td>
-            <a href="{{ url_for('inventory.movements', product_id=product.id) }}">View Movements</a> ·
-            <a href="{{ url_for('inventory.allocations', product_id=product.id) }}">View Allocations</a>
-            {% for action, label in [('ADD', 'Add Stock'), ('ADJUST', 'Adjust Stock'), ('REMOVE', 'Remove Stock')] %}
-            <details><summary>{{ label }}</summary>
-              <form method="post" action="{{ url_for('inventory.adjust', product_id=product.id) }}" class="editor-form narrow-form">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="action" value="{{ action }}">
-                <label>{{ 'New On Hand total' if action == 'ADJUST' else 'Quantity' }} <input name="quantity" type="number" min="{{ 0 if action == 'ADJUST' else 1 }}" max="4294967295" required></label>
-                <label>Reason <input name="note" required></label><button class="button">{{ label }}</button>
-              </form>
-            </details>
-            {% endfor %}
-          </td>
+        <tr data-product data-name="{{ product.name }}" data-image="{{ product.image_url or '' }}" data-on-hand="{{ product.on_hand }}" data-allocated="{{ product.allocated }}" data-available="{{ product.available_stock }}" data-adjust-url="{{ url_for('inventory.adjust', product_id=product.id) }}" data-allocations-url="{{ url_for('inventory.allocations', product_id=product.id) }}">
+          <td><div class="admin-product">
+            {% if product.image_url %}<img class="admin-thumbnail" src="{{ product.image_url }}" alt="" width="48" height="48">{% else %}<span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span>{% endif %}
+            <div class="inventory-product-info"><strong>{{ product.name }}</strong>{% if product.sku %}<small>SKU: {{ product.sku }}</small>{% endif %}
+              {% if product.on_hand == 0 %}<span class="inventory-status out">Out of Stock</span>{% elif product.available_stock == 0 %}<span class="inventory-status allocated">Fully Allocated</span>{% else %}<span class="inventory-status in">In Stock</span>{% endif %}
+            </div>
+          </div></td>
+          <td>{{ product.on_hand }}</td><td>{{ product.allocated }}</td><td>{{ product.available_stock }}</td>
+          <td><div class="inventory-actions">
+            <button type="button" class="inventory-stock-button" data-open-add>+ Stock</button>
+            <details class="inventory-menu"><summary aria-label="More actions for {{ product.name }}">⋯</summary><div>
+              <button type="button" data-open-adjust>Adjust Stock</button>
+              <a href="{{ url_for('inventory.movements', product_id=product.id) }}">View Movements</a>
+              <a href="{{ url_for('inventory.allocations', product_id=product.id) }}">View Allocations</a>
+            </div></details>
+          </div></td>
         </tr>
-      {% else %}<tr><td colspan="6">No products match.</td></tr>{% endfor %}
+      {% else %}<tr><td colspan="5">No products match.</td></tr>{% endfor %}
       </tbody>
     </table>
   </div>
 </section>
+
+<dialog class="inventory-dialog" id="stock-dialog" aria-labelledby="stock-dialog-title">
+  <form method="post" class="inventory-dialog-form" id="stock-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="action">
+    <div class="inventory-dialog-heading"><div><p class="eyebrow">INVENTORY</p><h2 id="stock-dialog-title"></h2></div><button type="button" class="inventory-close" data-close aria-label="Close">×</button></div>
+    <div class="admin-product inventory-dialog-product"><img class="admin-thumbnail" alt="" hidden><span class="admin-thumbnail admin-thumbnail-placeholder" aria-hidden="true">✳</span><strong data-product-name></strong></div>
+    <div class="inventory-metrics"><span>On Hand<strong data-current-hand></strong></span><span>Allocated<strong data-current-allocated></strong></span><span>Available<strong data-current-available></strong></span></div>
+    <label for="stock-quantity" data-quantity-label>Quantity</label>
+    <div class="quantity-control"><button type="button" data-step="-1" aria-label="Decrease quantity">−</button><input id="stock-quantity" name="quantity" type="number" step="1" required><button type="button" data-step="1" aria-label="Increase quantity">+</button></div>
+    <div class="inventory-quick" aria-label="Quick quantities"><button type="button" data-quick="1">1</button><button type="button" data-quick="5">5</button><button type="button" data-quick="10">10</button><button type="button" data-quick="20">20</button><button type="button" data-quick="50">50</button></div>
+    <div data-adjust-note hidden><label for="stock-note">Note <span class="optional">(optional)</span></label><textarea id="stock-note" name="note" rows="2"></textarea></div>
+    <div class="inventory-preview" aria-live="polite"><strong>Inventory preview</strong><p data-preview></p><p data-stock-error class="inventory-error"></p><a data-allocation-link hidden>View associated allocations →</a></div>
+    <button type="submit" class="button" data-stock-submit></button>
+  </form>
+</dialog>
+
+<dialog class="inventory-dialog inventory-bulk-dialog" id="bulk-dialog" aria-labelledby="bulk-title">
+  <form method="post" action="{{ url_for('inventory.bulk_add') }}" class="inventory-dialog-form" id="bulk-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="inventory-dialog-heading"><div><p class="eyebrow">INVENTORY</p><h2 id="bulk-title">Add Stock</h2><p class="intro">Register stock for multiple products.</p></div><button type="button" class="inventory-close" data-close aria-label="Close">×</button></div>
+    <div data-bulk-rows></div>
+    <button type="button" class="inventory-secondary" data-add-row>+ Add Another Product</button>
+    <div class="inventory-preview"><strong>Total units to add</strong><strong data-bulk-total>0</strong></div>
+    <button type="submit" class="button">Save Inventory</button>
+  </form>
+</dialog>
+<template id="bulk-row-template">
+  <div class="inventory-bulk-row">
+    <label>Product<select name="product_id" required><option value="">Select a product</option>{% for product in all_products %}<option value="{{ product.id }}" data-on-hand="{{ product.on_hand }}">{{ product.name }}{% if product.sku %} ({{ product.sku }}){% endif %}</option>{% endfor %}</select></label>
+    <label>Quantity<input name="quantity" type="number" min="1" max="{{ max_quantity }}" step="1" required></label>
+    <button type="button" class="inventory-secondary" data-remove-row aria-label="Remove product row">Remove</button>
+  </div>
+</template>
+<script src="{{ url_for('static', filename='inventory.js') }}" defer></script>
 {% endblock %}

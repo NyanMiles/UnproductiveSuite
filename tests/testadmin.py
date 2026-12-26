@@ -1430,8 +1430,8 @@ class AdminTests(unittest.TestCase):
         self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
         self.post("/catalog/admin/orders/1/status", expected_status="IN_FULFILLMENT", status="READY_FOR_DELIVERY")
         self.assertIn(b"Print", self.client.get("/catalog/admin/stock/?q=print-001").data)
-        self.assertNotIn(b"Pin", self.client.get("/catalog/admin/stock/?filter=low").data)
-        self.assertIn(b"Pin", self.client.get("/catalog/admin/stock/?filter=out").data)
+        self.assertNotIn(b'data-name="Pin"', self.client.get("/catalog/admin/stock/?filter=low").data)
+        self.assertIn(b'data-name="Pin"', self.client.get("/catalog/admin/stock/?filter=out").data)
         self.post("/catalog/admin/stock/7/adjust", action="ADJUST", quantity="4", note="Count")
         self.post("/catalog/admin/stock/7/adjust", action="REMOVE", quantity="3", note="Too many")
         self.assertEqual(self.rows("SELECT quantity FROM shop_stock_lots"), [(7,)])
@@ -1442,6 +1442,61 @@ class AdminTests(unittest.TestCase):
             self.assertIn(expected, movements)
         self.assertIn(b"ORD-00000001", self.client.get("/catalog/admin/stock/7/allocations").data)
         self.assertEqual(self.rows("SELECT quantity FROM shop_order_allocations"), [(5,)])
+
+    def test_inventory_statuses_and_reason_free_adjustments(self):
+        self.post("/catalog/admin/stock/7/adjust", action="ADD", quantity="7")
+        self.create(qty="5")
+        self.post("/catalog/admin/orders/1/status", expected_status="PENDING_REVIEW", status="IN_FULFILLMENT")
+        self.post("/catalog/admin/orders/1/status", expected_status="IN_FULFILLMENT", status="READY_FOR_DELIVERY")
+        self.post("/catalog/admin/stock/7/adjust", action="ADJUST", quantity="4")
+        self.assertEqual(self.rows("SELECT SUM(quantity) FROM shop_stock_lots WHERE product_id=7"), [(7,)])
+        self.post("/catalog/admin/stock/7/adjust", action="ADJUST", quantity="5")
+        self.assertEqual(self.rows("SELECT action, quantity FROM shop_stock_events WHERE action='ADJUST'"), [("ADJUST", -2)])
+        page = self.client.get("/catalog/admin/stock/").data
+        self.assertIn(b"Fully Allocated", page)
+        self.assertIn(b"Out of Stock", page)
+        self.assertNotIn(b"Remove Stock", page)
+        self.assertNotIn(b">Reason", page)
+        filtered = self.client.get("/catalog/admin/stock/?filter=allocated").data
+        self.assertIn(b'data-name="Print"', filtered)
+        self.assertNotIn(b'data-name="Pin"', filtered)
+        filtered = self.client.get("/catalog/admin/stock/?filter=out").data
+        self.assertIn(b'data-name="Pin"', filtered)
+        self.assertNotIn(b'data-name="Print"', filtered)
+        allocation = self.client.get("/catalog/admin/stock/7/allocations").data
+        self.assertIn(b"Pat", allocation)
+        self.assertIn(b"ORD-00000001", allocation)
+        self.assertIn(b"Not scheduled", allocation)
+        captured = []
+        def capture(sender, template, context, **extra):
+            captured.append(context)
+        with template_rendered.connected_to(capture, app):
+            self.client.get("/catalog/admin/stock/7/movements")
+        events = captured[-1]["events"]
+        adjustment = next(event for event in events if event["action"] == "ADJUST")
+        self.assertEqual((adjustment["previous_stock"], adjustment["resulting_stock"]), (7, 5))
+
+    def test_bulk_add_is_validated_atomic_and_records_movements(self):
+        from werkzeug.datastructures import MultiDict
+        url = "/catalog/admin/stock/bulk-add"
+        def submit(rows):
+            return self.client.post(url, data=MultiDict([("csrf_token", "test-token")] + rows), follow_redirects=True)
+        response = submit([("product_id", "7"), ("quantity", "2"), ("product_id", "8"), ("quantity", "3"),
+                           ("product_id", "7"), ("quantity", "4")])
+        self.assertIn(b"Inventory stock added", response.data)
+        self.assertEqual(self.rows("SELECT product_id, SUM(quantity) FROM shop_stock_lots GROUP BY product_id ORDER BY product_id"),
+                         [(7, 6), (8, 3)])
+        self.assertEqual(self.rows("SELECT product_id, action, quantity FROM shop_stock_events ORDER BY product_id"),
+                         [(7, "ADD", 6), (8, "ADD", 3)])
+        response = submit([("product_id", "7"), ("quantity", "1"), ("product_id", "8"), ("quantity", "4294967295")])
+        self.assertIn(b"exceeds the supported quantity", response.data)
+        self.assertEqual(self.rows("SELECT product_id, SUM(quantity) FROM shop_stock_lots GROUP BY product_id ORDER BY product_id"),
+                         [(7, 6), (8, 3)])
+        self.assertEqual(len(self.rows("SELECT id FROM shop_stock_events")), 2)
+        response = submit([("product_id", "7"), ("quantity", "0")])
+        self.assertIn(b"Quantity must be", response.data)
+        self.assertEqual(self.client.post(url).status_code, 400)
+        self.assertEqual(self.make_client(is_admin=False).post(url).status_code, 302)
 
     def test_legacy_fulfillment_report_and_migration_preserve_data(self):
         self.create(qty="3")

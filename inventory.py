@@ -403,7 +403,7 @@ def prevent_caching(response):
 def index():
     search = request.args.get("q", "").strip()
     stock_filter = request.args.get("filter", "all")
-    if stock_filter not in ("all", "low", "out"):
+    if stock_filter not in ("all", "low", "in", "allocated", "out"):
         abort(400, description="Invalid inventory filter.")
     with database() as db:
         db.cursor.execute("SELECT id, name, sku, image_url FROM catalog_products ORDER BY name, id")
@@ -421,14 +421,21 @@ def index():
             product["allocated"] = sum(lot["reserved"] for lot in lots)
             product["available_stock"] = product["on_hand"] - product["allocated"]
     totals = {key: sum(product[key] for product in products) for key in ("on_hand", "allocated", "available_stock")}
+    totals["out_of_stock"] = sum(product["on_hand"] == 0 for product in products)
+    all_products = list(products)
     products = [product for product in products
                 if search.casefold() in product["name"].casefold() or
                 search.casefold() in (product["sku"] or "").casefold()]
     if stock_filter == "low":
         products = [product for product in products if 0 < product["available_stock"] <= 5]
+    elif stock_filter == "in":
+        products = [product for product in products if product["available_stock"] > 0]
+    elif stock_filter == "allocated":
+        products = [product for product in products if product["on_hand"] > 0 and product["available_stock"] == 0]
     elif stock_filter == "out":
-        products = [product for product in products if product["available_stock"] == 0]
-    return render_template("admin_inventory.html", products=products, totals=totals, search=search, stock_filter=stock_filter)
+        products = [product for product in products if product["on_hand"] == 0]
+    return render_template("admin_inventory.html", products=products, all_products=all_products, totals=totals,
+                           search=search, stock_filter=stock_filter, max_quantity=MAX_QUANTITY)
 
 
 @inventory_bp.post("/<int:product_id>/adjust")
@@ -439,8 +446,8 @@ def adjust(product_id):
         action = request.form.get("action", "")
         quantity = parse_quantity(request.form.get("quantity", ""), positive=action != "ADJUST")
         note = request.form.get("note", "").strip()
-        if action not in ("ADD", "ADJUST", "REMOVE") or not note or len(note.encode("utf-8")) > 65535:
-            raise ValueError("Choose an adjustment type and enter a reason.")
+        if action not in ("ADD", "ADJUST", "REMOVE") or len(note.encode("utf-8")) > 65535:
+            raise ValueError("Choose a valid adjustment type and note.")
         with database() as db:
             lock_product(db.cursor, product_id)
             lots = lot_rows(db.cursor, product_id)
@@ -478,6 +485,44 @@ def adjust(product_id):
     return redirect(url_for("inventory.index"))
 
 
+@inventory_bp.post("/bulk-add")
+@admin_required
+def bulk_add():
+    check_csrf()
+    try:
+        product_ids = request.form.getlist("product_id")
+        quantities = request.form.getlist("quantity")
+        if not product_ids or len(product_ids) != len(quantities):
+            raise ValueError("Choose a product and quantity for each row.")
+        additions = {}
+        for raw_id, raw_quantity in zip(product_ids, quantities):
+            product_id = parse_quantity(raw_id, positive=True)
+            quantity = parse_quantity(raw_quantity, positive=True)
+            additions[product_id] = additions.get(product_id, 0) + quantity
+            if additions[product_id] > MAX_QUANTITY:
+                raise ValueError("On-hand stock exceeds the supported quantity.")
+        with database() as db:
+            for product_id in sorted(additions):
+                lock_product(db.cursor, product_id)
+            for product_id, quantity in sorted(additions.items()):
+                lots = lot_rows(db.cursor, product_id)
+                if any(lot["reserved"] > lot["quantity"] for lot in lots):
+                    raise ValueError("Inventory or allocation data needs reconciliation.")
+                if sum(lot["quantity"] for lot in lots) + quantity > MAX_QUANTITY:
+                    raise ValueError("On-hand stock exceeds the supported quantity.")
+                db.cursor.execute(
+                    "INSERT INTO shop_stock_lots (product_id, quantity, created_at) VALUES (%s, %s, UTC_TIMESTAMP())",
+                    (product_id, quantity),
+                )
+                event(db.cursor, product_id, db.cursor.lastrowid, "ADD", quantity)
+            db.connection.commit()
+    except ValueError as exc:
+        flash(str(exc), "error")
+    else:
+        flash("Inventory stock added.", "success")
+    return redirect(url_for("inventory.index"))
+
+
 @inventory_bp.post("/orders/<int:order_id>/products/<int:product_id>")
 @admin_required
 def reserve(order_id, product_id):
@@ -495,7 +540,12 @@ def movements(product_id):
             "LEFT JOIN shop_orders o ON o.id=e.order_id WHERE e.product_id=%s ORDER BY e.id DESC",
             (product_id,),
         )
-        events = db.cursor.fetchall()
+        events = list(db.cursor.fetchall())
+        on_hand = sum(lot["quantity"] for lot in lot_rows(db.cursor, product_id))
+        for movement in events:
+            movement["resulting_stock"] = on_hand
+            on_hand -= movement["quantity"]
+            movement["previous_stock"] = on_hand
     return render_template("inventory_detail.html", product=product, events=events, allocations=None)
 
 
@@ -505,9 +555,13 @@ def allocations(product_id):
     with database() as db:
         product = lock_product(db.cursor, product_id)
         db.cursor.execute(
-            "SELECT a.order_id, o.status, SUM(a.quantity) AS quantity FROM shop_order_allocations a "
+            "SELECT a.order_id, o.status, COALESCE(o.customer_name,c.name) AS customer_name, "
+            "COALESCE(o.scheduled_delivery_date,o.estimated_delivery_date) AS delivery_date, "
+            "SUM(a.quantity) AS quantity FROM shop_order_allocations a "
             "JOIN shop_stock_lots l ON l.id=a.lot_id JOIN shop_orders o ON o.id=a.order_id "
-            "WHERE l.product_id=%s GROUP BY a.order_id,o.status ORDER BY a.order_id", (product_id,),
+            "JOIN shop_customers c ON c.id=o.customer_id WHERE l.product_id=%s "
+            "GROUP BY a.order_id,o.status,o.customer_name,c.name,o.scheduled_delivery_date,o.estimated_delivery_date "
+            "ORDER BY a.order_id", (product_id,),
         )
         rows = db.cursor.fetchall()
     return render_template("inventory_detail.html", product=product, events=None, allocations=rows)
